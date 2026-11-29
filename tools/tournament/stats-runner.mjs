@@ -22,7 +22,20 @@
  * - One job per match from matches/matches.json. A recording with no match in it at all
  *   (scores and names never reached Supabase) becomes one job for the whole recording,
  *   so nothing recorded is left unprocessed.
- * - Video is never deleted here.
+ * - With --delete-video-when-done (Hamza 2026-11-29: "delete the recordings once stats are
+ *   done, but must be sure the stats are done for that"), a 10-minute video file is deleted
+ *   only when every stats job that reads any of it has FINISHED WITH THE VIDEO: the job ended
+ *   well (DONE), its page exists, and the three steps that read video (median, people, tags)
+ *   each left their done-marker. The later steps (looks, grouping, page, payload) and sending
+ *   need only the job's own folder, so they can still be re-run. Footage that no stats job
+ *   will ever read (warm-up before a match, a gap between matches, a test) is deleted one day
+ *   after its recording ended. Each deletion is noted in stats-out/deleted-video.jsonl
+ *   before the file goes, then in history.txt. Kept and shown on STATS.txt for a person instead:
+ *   video of a match still open, and video a match's later times cover that no job read.
+ *   Footage next to a match whose times the match log isn't sure of waits 3 days instead of
+ *   one. Without the flag nothing is deleted.
+ *   Why: the box recorded 52 GB in one day and filled its disk on 2026-11-25; no stats and
+ *   no recording happened for 4 days after that.
  *
  * ── WHY IT'S BUILT THIS WAY (change at your peril) ──
  * - Pause = SIGSTOP to the job's whole process group (python and its ffmpeg); resume =
@@ -36,12 +49,25 @@
  *   cheap.
  * - Under pm2, argv[1] is pm2's own wrapper: the "am I the program" check uses
  *   pm_exec_path (same as the recorder; found in review 2026-11-21).
+ * - Deleting happens inside this loop, right after the job plan is made, not in a separate
+ *   program: a separate cleaner could delete a file between this loop planning a job on it
+ *   and the job reading it.
+ * - A deleted file stays in the plan as a "gone" file (from deleted-video.jsonl). Without it,
+ *   deleting a match's files would split its recording in two, and each half, no longer
+ *   touching the match, would become a new whole-recording job; a match the log never closed
+ *   would also lose its recording and then block every later recording on that court.
+ * - "Used by" is both the plan (any job whose time touches the file) and every job folder's
+ *   list.ffconcat (the exact files a prepared job reads): a job whose times changed in the
+ *   match log since it was prepared still protects the files it reads.
  *
  * ── DO NOT ──
  * - Don't start a job while anything is busy, and don't shorten FREE_FOR_MS without
  *   thinking about a stream that stops for 2 minutes and starts again.
  * - Don't print ps lines: the streamer's command holds the camera login and stream keys.
- * - Don't delete recordings from here.
+ * - Don't delete video anywhere but cleanVideo/videoToDelete, and don't treat DONE alone as
+ *   "finished with the video": a job made by an older run_job.py has no step markers.
+ * - Don't count a job skipped for a court-id clash or a missing court outline as finished:
+ *   it is meant to be fixed and run, and needs its video.
  */
 import fs from 'node:fs';
 import os from 'node:os';
@@ -60,10 +86,24 @@ const SESSION_GAP_S = 60; // files further apart than this belong to different r
 // streams: the i5-6600 slows itself at 100 °C. 80 was tried on the box (2026-11-22): its
 // hottest sensor reached 83 under the people finder and the job kept pausing and resuming.
 const MAX_TEMP_C = 90;
-// Stats files share the disk with the recordings; the recorder stops at 15 GB free because a
-// full disk can stop the live stream. Stats freeze 10 GB above that (review 2026-11-22).
-const MIN_FREE_GB = 25;
+// 15 GB is the floor that keeps the live stream safe (a full disk can stop it). The recorder
+// stops ABOVE it (20 GB, ecosystem.config.cjs) so stats can always work, finish jobs and free
+// their video. Stats stopping above the recorder instead (25 vs 15 until 2026-11-29) locked the
+// Hello Padel box for 4 days: recordings filled the disk to 15 GB, stats waited for 25, nothing
+// was worked out and nothing new was recorded.
+const MIN_FREE_GB = 15;
 const RECORDING_CHUNK_MS = 90 * 60_000; // a whole-recording job is cut into pieces this long (memory: review 2026-11-22)
+// Deleting video (--delete-video-when-done). A file is touched only this long after it ended
+// and was last written, so the recorder has long closed it.
+const DELETE_DONE_AFTER_MS = 30 * 60_000;
+// Footage no job reads waits a day after its recording ended: time for a person to look, and
+// for the match log to close a match it was late on.
+const DELETE_UNUSED_AFTER_MS = 24 * 3600_000;
+// ...and 3 days when it is next to a match whose times the match log isn't sure of (it may be
+// play the log missed). Not longer: the log loses its connection dozens of times a day, and
+// holding that footage for good would fill the disk again (review 2026-11-29).
+const DELETE_UNSURE_AFTER_MS = 3 * 24 * 3600_000;
+const VIDEO_STEPS = ['median', 'people', 'tags']; // the run_job.py steps that read the video
 
 const pad = (n) => String(n).padStart(2, '0');
 export function isoLocal(ms) {
@@ -167,9 +207,12 @@ const teamsOf = (m) => (m.red_team || m.blue_team ? `${m.red_team || '?'} vs ${m
  * a match still open on a court whose recording has finished (the last match of the day
  * when no scores came) ends with that recording. Recordings with no match in them become
  * one whole-recording job. nowMs only decides whether a recording has finished.
+ * The returned list also carries .waiting: [{court, ws, we}] for matches still open (no job
+ * yet), whose video must be kept.
  */
 export function planJobs({ matches, sessionsByCourt, live = new Set(), nowMs = Date.now() }) {
   const jobs = [];
+  const waiting = [];
   const covered = new Map();
   for (const m of matches) {
     if (!m.startMs) continue;
@@ -183,6 +226,8 @@ export function planJobs({ matches, sessionsByCourt, live = new Set(), nowMs = D
       if (!s || live.has(m.court) || nowMs - s.endMs < 20 * 60_000) {
         // its time is taken even while it waits, so its recording isn't also done as "no match" (review 2026-11-22)
         covered.set(m.court, [...(covered.get(m.court) ?? []), [ws, s?.endMs ?? Infinity]]);
+        // and its video is kept: while the court is live the recording (and so the match) keeps growing
+        waiting.push({ court: m.court, ws, we: s && !live.has(m.court) ? s.endMs : Infinity });
         continue;
       }
       we = s.endMs;
@@ -197,7 +242,7 @@ export function planJobs({ matches, sessionsByCourt, live = new Set(), nowMs = D
       const pwe = k === pieces - 1 ? we : Math.round(ws + (k + 1) * step);
       jobs.push({
         id: k === 0 ? `${m.court}-${stamp(m.startMs)}` : `${m.court}-${stamp(m.startMs)}-p${k + 1}`,
-        kind: 'match', court: m.court, n: m.n, ws: pws, we: pwe, teams: teamsOf(m),
+        kind: 'match', court: m.court, n: m.n, ws: pws, we: pwe, teams: teamsOf(m), logCourtId: m.court_id ?? null,
         title: `${m.court} match ${m.n}: ${teamsOf(m)} (${hm(Math.max(pws, m.startMs))}–${hm(pwe)})${pieces > 1 ? ` part ${k + 1} of ${pieces}` : ''}`,
         checks: [...(m.checks ?? []), ...(endNote ? [endNote] : []), ...(pieces > 1 ? [`over ${mins(RECORDING_CHUNK_MS)} long: cut into ${pieces} parts`] : [])],
       });
@@ -223,7 +268,114 @@ export function planJobs({ matches, sessionsByCourt, live = new Set(), nowMs = D
       }
     }
   }
-  return jobs.sort((x, y) => x.ws - y.ws);
+  const out = jobs.sort((x, y) => x.ws - y.ws);
+  out.waiting = waiting;
+  return out;
+}
+
+/**
+ * Whether a stats job still needs its video (job folder -> 'needed' | 'finished' | 'none').
+ * 'finished': it ended well (DONE), its page exists and every step that reads video left its
+ * done-marker. 'none': it will never read video (under a minute of it, or skipped on purpose
+ * by a person). Anything else, including FAILED and a court-id clash, is 'needed'.
+ */
+export function videoStateOf(dir) {
+  const has = (f) => fs.existsSync(path.join(dir, f));
+  if (has('DONE')) return VIDEO_STEPS.every((s) => has(`.done-${s}`)) && has('whos-who.html') ? 'finished' : 'needed';
+  if (has('NO-VIDEO')) {
+    let why = '';
+    try { why = fs.readFileSync(path.join(dir, 'NO-VIDEO'), 'utf8'); } catch { return 'needed'; }
+    return /^(only \d+ s of recording|skipped on purpose|video deleted earlier)/.test(why) ? 'none' : 'needed';
+  }
+  return 'needed';
+}
+
+/** Every video file a prepared job reads, from the job folders' list.ffconcat: Map(file -> [job ids]). */
+export function readListed(outDir) {
+  const listed = new Map();
+  let ids = [];
+  try { ids = fs.readdirSync(outDir, { withFileTypes: true }).filter((d) => d.isDirectory()).map((d) => d.name); } catch { return listed; }
+  for (const id of ids) {
+    let body = '';
+    try { body = fs.readFileSync(path.join(outDir, id, 'list.ffconcat'), 'utf8'); } catch { continue; }
+    for (const line of body.split('\n')) {
+      const m = line.match(/^file '(.*)'$/);
+      if (!m) continue;
+      const file = m[1].replace(/'\\''/g, "'"); // concatFor's quoting, undone
+      listed.set(file, [...(listed.get(file) ?? []), id]);
+    }
+  }
+  return listed;
+}
+
+const overlapS = (a, b, c, d) => Math.max(0, Math.min(b, d) - Math.max(a, c)) / 1000;
+// A match the match log isn't sure about: the footage around it may be play it missed.
+const UNSURE_TIMES = /real start is earlier|was not listening/;
+
+/**
+ * Which recording files may be deleted now, and why. Returns [{court, file, name, ref, why}],
+ * plus .held: [{court, file, why}] for files kept for a reason a person may need to look at
+ * (a match still open, match times changed after its job was made, a match with unsure times).
+ *
+ * A file goes when every job using it is 'finished' (and it ended and was last written 30+ min
+ * ago), or when no job uses it and its recording ended a day ago. A job that is already prepared
+ * (preparedOf gives the times in its job.json) uses only the files in its list.ffconcat (through
+ * `listed`); time the plan has given it since is video nobody read, and is kept. A job not
+ * prepared yet uses every file its planned time touches. stateOf(jobId) -> videoStateOf of its
+ * folder; mtimeOf(file) -> last write in ms, or null when the file is gone.
+ */
+export function videoToDelete({ sessionsByCourt, jobs, waiting = [], listed = new Map(), stateOf, mtimeOf, preparedOf = () => null, nowMs = Date.now() }) {
+  const out = [];
+  out.held = [];
+  for (const [court, sessions] of sessionsByCourt) {
+    for (const s of sessions) {
+      const unsure = jobs.filter((j) => j.court === court && j.kind === 'match' && j.ws < s.endMs && j.we > s.startMs
+        && (j.checks ?? []).some((c) => UNSURE_TIMES.test(c))).map((j) => j.id);
+      for (const f of s.files) {
+        if (f.gone) continue;
+        const file = path.join(s.dir, f.name);
+        const fe = f.startMs + f.durS * 1000;
+        const mtime = mtimeOf(file);
+        if (mtime === null) continue;
+        if (waiting.some((w) => w.court === court && w.ws < fe && w.we > f.startMs)) {
+          out.held.push({ court, file, kind: 'a match on this court is still open (it ends when the match log closes it)' });
+          continue;
+        }
+        const users = new Set(listed.get(file) ?? []);
+        const unread = [];
+        for (const j of jobs) {
+          if (j.court !== court || !(j.ws < fe && j.we > f.startMs)) continue;
+          const pw = preparedOf(j.id);
+          if (!pw) { users.add(j.id); continue; }
+          const outside = overlapS(f.startMs, fe, j.ws, Math.min(j.we, pw.ws)) + overlapS(f.startMs, fe, Math.max(j.ws, pw.we), j.we);
+          if (outside >= 1) unread.push(j.id);
+        }
+        // ...unless a DIFFERENT job read this file (its list.ffconcat names it), e.g. the recording's
+        // own job: then the usual rule below decides (review 2026-11-29: holding it anyway never
+        // cleared). The grown job's own list doesn't count: it read only its old times.
+        if (unread.length && !(listed.get(file) ?? []).some((id) => !unread.includes(id))) {
+          out.held.push({ court, file, kind: 'match times changed after the job was made: delete that job\'s folder in stats-out to have it re-made with the new times', why: unread.join(', ') });
+          continue;
+        }
+        const states = [...users].map((id) => [id, stateOf(id)]);
+        if (states.some(([, st]) => st !== 'finished' && st !== 'none')) continue;
+        const done = states.filter(([, st]) => st === 'finished').map(([id]) => id);
+        if (done.length) {
+          if (nowMs - fe >= DELETE_DONE_AFTER_MS && nowMs - mtime >= DELETE_DONE_AFTER_MS) {
+            out.push({ court, file, name: f.name, ref: f, why: `stats done (${done.join(', ')})` });
+          }
+        } else {
+          const wait = unsure.length ? DELETE_UNSURE_AFTER_MS : DELETE_UNUSED_AFTER_MS;
+          if (nowMs - s.endMs >= wait && nowMs - mtime >= wait) {
+            out.push({ court, file, name: f.name, ref: f, why: `no stats job reads it${users.size ? ` (${[...users].join(', ')} skipped)` : ''}; its recording ended over ${unsure.length ? `3 days ago (next to ${unsure.join(', ')}, whose times the match log isn't sure of)` : 'a day ago'}` });
+          } else if (unsure.length) {
+            out.held.push({ court, file, kind: 'no job reads it, next to a match with unsure times: kept 3 days', why: unsure.join(', ') });
+          }
+        }
+      }
+    }
+  }
+  return out;
 }
 
 function readPs() {
@@ -314,7 +466,8 @@ const USAGE = `usage: stats-runner.mjs --root DIR [--env-file cameras.env --came
   --courts stats/courts.json   (per court: poly, court, size, court_id)
   [--ground-env .env]          (DROPSHOT_GROUND_ID: the venue's id for the backend upload)
   [--python stats-venv/bin/python] [--job-script stats/run_job.py] [--models stats/models]
-  [--ignore /hlscam/] [--free-for-s 300] [--check-ms 10000] [--for S]`;
+  [--ignore /hlscam/] [--free-for-s 300] [--check-ms 10000] [--for S]
+  [--delete-video-when-done]   (delete each video file once every stats job reading it is done)`;
 
 function parseArgs(argv) {
   const a = { cameras: [], ignore: [], root: process.cwd() };
@@ -333,6 +486,7 @@ function parseArgs(argv) {
     else if (k === '--free-for-s') FREE_FOR_MS = Number(v()) * 1000;
     else if (k === '--check-ms') CHECK_MS = Number(v());
     else if (k === '--for') a.forS = Number(v());
+    else if (k === '--delete-video-when-done') a.deleteVideo = true;
     else throw new Error(`unknown option ${k}\n${USAGE}`);
   }
   const R = path.resolve(a.root);
@@ -458,15 +612,90 @@ async function main() {
     return 'WAITING';
   };
 
+  // ---- deleting video once its stats are done (--delete-video-when-done) ----------
+  const goneFile = path.join(a.out, 'deleted-video.jsonl');
+  let videoNote = { files: 0, bytes: 0 }; // deleted so far (files no longer on disk)
+  let videoHeld = []; // kept for a reason a person may need to look at (see videoToDelete)
+  /** Deleted files by court: Map(court -> Map(name -> note)). A broken line is skipped. */
+  const readGone = () => {
+    const gone = new Map();
+    let body = '';
+    try { body = fs.readFileSync(goneFile, 'utf8'); } catch { return gone; }
+    for (const line of body.split('\n')) {
+      let g;
+      try { g = JSON.parse(line); } catch { continue; }
+      if (!g?.court || !g?.name || !(g.durS > 0)) continue;
+      if (!gone.has(g.court)) gone.set(g.court, new Map());
+      gone.get(g.court).set(g.name, g);
+    }
+    return gone;
+  };
+  const cleanVideo = (sessionsByCourt, planned) => {
+    let del = [];
+    try {
+      // Real paths on both sides: a job's list.ffconcat holds the --root spelling of the run that
+      // made it, and a different spelling (a symlink) must not hide that the job reads a file.
+      const real = (p) => { try { return fs.realpathSync(p); } catch { return p; } };
+      const realDir = new Map();
+      const realOf = (f) => { const d = path.dirname(f); if (!realDir.has(d)) realDir.set(d, real(d)); return path.join(realDir.get(d), path.basename(f)); };
+      const listed = new Map();
+      for (const [f, ids] of readListed(a.out)) listed.set(realOf(f), [...(listed.get(realOf(f)) ?? []), ...ids]);
+      const realSessions = new Map([...sessionsByCourt].map(([c, ss]) => [c, ss.map((x) => ({ ...x, dir: real(x.dir) }))]));
+      del = videoToDelete({
+        sessionsByCourt: realSessions, jobs: planned, waiting: planned.waiting ?? [], listed,
+        stateOf: (id) => videoStateOf(jobDir(id)),
+        mtimeOf: (f) => { try { return fs.statSync(f).mtimeMs; } catch { return null; } },
+        preparedOf: (id) => { const jj = readJson(path.join(jobDir(id), 'job.json')); return jj && Number.isFinite(jj.ws) && Number.isFinite(jj.we) ? { ws: jj.ws, we: jj.we } : null; },
+      });
+    } catch (err) { history(`could not work out which video to delete (${err.message}); nothing deleted`); return; }
+    // what is kept for a reason a person may need to look at, by reason, for STATS.txt
+    const held = new Map();
+    for (const h of del.held ?? []) {
+      let size = 0;
+      try { size = fs.statSync(h.file).size; } catch { /* gone */ }
+      const r = held.get(h.kind) ?? { files: 0, bytes: 0, ids: new Set() };
+      if (h.why) for (const id of h.why.split(', ')) r.ids.add(id);
+      held.set(h.kind, { files: r.files + 1, bytes: r.bytes + size, ids: r.ids });
+    }
+    videoHeld = [...held].map(([kind, r]) => {
+      const ids = [...r.ids];
+      return `${r.files} files (${(r.bytes / 1e9).toFixed(1)} GB): ${kind}${ids.length ? ` [${ids.slice(0, 3).join(', ')}${ids.length > 3 ? `, +${ids.length - 3} more` : ''}]` : ''}`;
+    });
+    for (const d of del) {
+      const real = path.resolve(d.file);
+      let recRoot = a.recordings;
+      try { recRoot = fs.realpathSync(a.recordings); } catch { /* compare as given */ }
+      if (path.dirname(path.dirname(real)) !== recRoot || !real.endsWith('.mkv')) continue; // only our own recordings
+      let st;
+      try { st = fs.statSync(real); } catch { continue; }
+      // the note goes first: a file deleted without it would drop out of the plan (see the header)
+      const note = { court: d.court, name: d.name, startMs: d.ref.startMs, durS: d.ref.durS, bytes: st.size, deleted: isoLocal(Date.now()), why: d.why };
+      try { fs.appendFileSync(goneFile, `${JSON.stringify(note)}\n`); } catch (err) { history(`could not note ${d.court}/${d.name} in ${goneFile} (${err.message}): not deleted`); continue; }
+      try { fs.unlinkSync(real); } catch (err) { history(`could not delete ${d.court}/${d.name} (${err.message})`); continue; }
+      d.ref.gone = true;
+      videoNote.files++;
+      videoNote.bytes += st.size;
+      history(`deleted video ${d.court}/${d.name} (${(st.size / 1e9).toFixed(2)} GB): ${d.why}`);
+    }
+  };
+
   const scan = () => {
     const sessionsByCourt = new Map();
     let courtDirs = [];
     try { courtDirs = fs.readdirSync(a.recordings, { withFileTypes: true }).filter((d) => d.isDirectory()).map((d) => d.name); } catch { /* none yet */ }
+    const gone = readGone();
+    videoNote = { files: 0, bytes: 0 };
     for (const c of courtDirs) {
       const dir = path.join(a.recordings, c);
       let names = [];
       try { names = fs.readdirSync(dir).filter((f) => f.endsWith('.mkv')); } catch { /* gone */ }
-      sessionsByCourt.set(c, sessionsOf(names, durOf(dir)).map((s) => ({ ...s, dir })));
+      // deleted files stay in the plan with their noted length, marked gone (see the header)
+      const ghosts = new Map([...(gone.get(c) ?? new Map())].filter(([n]) => !names.includes(n)));
+      for (const g of ghosts.values()) { videoNote.files++; videoNote.bytes += g.bytes ?? 0; }
+      const probe = durOf(dir);
+      const ss = sessionsOf([...names, ...ghosts.keys()], (n) => ghosts.get(n)?.durS ?? probe(n));
+      for (const s of ss) for (const f of s.files) if (ghosts.has(f.name)) f.gone = true;
+      sessionsByCourt.set(c, ss.map((s) => ({ ...s, dir })));
     }
     const matches = readJson(path.join(a.matchesDir, 'matches.json')) ?? [];
     const live = new Set(busy.filter((w) => w.endsWith(' live')).map((w) => w.split(' ')[0]));
@@ -486,13 +715,17 @@ async function main() {
       j.sessions = sessionsByCourt.get(j.court) ?? [];
     }
     jobs = planned;
+    if (a.deleteVideo) cleanVideo(sessionsByCourt, planned);
   };
 
   const prepare = (j) => {
     const d = jobDir(j.id);
     fs.mkdirSync(d, { recursive: true });
     if (fs.existsSync(path.join(d, 'job.json'))) return true;
-    const files = j.sessions.flatMap((s) => s.files.map((f) => ({ ...f, dir: s.dir })));
+    const files = j.sessions.flatMap((s) => s.files.filter((f) => !f.gone).map((f) => ({ ...f, dir: s.dir })));
+    // Deleted video inside this job's time: read by earlier jobs (the match times or parts changed
+    // since). Say so instead of quietly working on part of the match (review 2026-11-29).
+    const goneS = Math.round(concatFor('', j.sessions.flatMap((s) => s.files.filter((f) => f.gone)), j.ws, j.we).heldS);
     let body = 'ffconcat version 1.0\n';
     let held = 0;
     const byDir = new Map();
@@ -503,15 +736,24 @@ async function main() {
       held += c.heldS;
     }
     const geo = courts[j.court];
-    if (held < 60 || !geo) {
-      const why = !geo ? `no court outline for ${j.court} in ${a.courts}` : `only ${Math.round(held)} s of recording in ${hm(j.ws)}–${hm(j.we)}`;
+    // The match log and courts.json each say which backend court a label is. If a relabel changed
+    // only one of them, this match's times would cut the video and its stats would go out under the
+    // other court's id, with no error anywhere (review 2026-11-24): refuse instead.
+    const idClash = j.kind === 'match' && geo?.court_id && j.logCourtId && j.logCourtId !== geo.court_id;
+    if (held < 60 || !geo || idClash) {
+      const why = !geo ? `no court outline for ${j.court} in ${a.courts}`
+        : idClash ? `${j.court} is court ${j.logCourtId} in the match log but ${geo.court_id} in ${a.courts}: fix whichever is wrong, then delete this file`
+        : goneS >= 1 ? `video deleted earlier: only ${Math.round(held)} s left in ${hm(j.ws)}–${hm(j.we)}; ${goneS} s of it had already been deleted (see deleted-video.jsonl)`
+        : `only ${Math.round(held)} s of recording in ${hm(j.ws)}–${hm(j.we)}`;
       fs.writeFileSync(path.join(d, 'NO-VIDEO'), `${why}\n`);
       history(`${j.id} skipped: ${why}`);
       return false;
     }
+    const goneNote = goneS >= 1 ? [`${goneS} s of this time had already been deleted (see deleted-video.jsonl): these stats cover only the rest`] : [];
+    if (goneNote.length) history(`${j.id}: ${goneNote[0]}`);
     fs.writeFileSync(path.join(d, 'list.ffconcat'), body);
     fs.writeFileSync(path.join(d, 'job.json'), `${JSON.stringify({
-      id: j.id, kind: j.kind, court_name: j.court, n: j.n, teams: j.teams, title: j.title, checks: j.checks,
+      id: j.id, kind: j.kind, court_name: j.court, n: j.n, teams: j.teams, title: j.title, checks: [...(j.checks ?? []), ...goneNote],
       ws: j.ws, we: j.we, start: isoLocal(j.ws), end: isoLocal(j.we), duration_s: Math.round(held),
       key: `ds-${j.id}`, poly: geo.poly, court: geo.court, size: geo.size, fps: geo.fps ?? 5, part_min: 10, device: 'cpu',
       court_id: geo.court_id ?? null, ground_id: groundId,
@@ -621,6 +863,9 @@ async function main() {
           `Box: free since ${hm(lastBusyAt)}: stats working`,
       worker ? `Now: ${worker.id} ${worker.paused ? 'PAUSED' : 'WORKING'} ${worker.pct}% (${worker.step}), started ${hm(worker.startedAt)}` : 'Now: nothing running',
       `Jobs: ${rows.length} (done ${count('DONE')}, waiting ${count('WAITING')}, failed ${count('FAILED')}, no video ${count('NO VIDEO')})`,
+      a.deleteVideo ? `Video: deleted once its stats are done. So far ${videoNote.files} files, ${(videoNote.bytes / 1e9).toFixed(1)} GB (${goneFile})`
+        : 'Video: never deleted (start with --delete-video-when-done to delete each file once its stats are done)',
+      ...(a.deleteVideo ? videoHeld.map((h) => `  kept: ${h}`) : []),
       '',
       `Details: ${path.join(a.out, 'ledger.txt')} (one line per match), ${histFile} (every change), <job>/log.txt`,
       '',

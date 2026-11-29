@@ -22,20 +22,20 @@ Rules that matter for testing (read in `match-stats.service.ts` / `engines/slots
 - Sending the same `matchId` again replaces the record. Without a `matchId`, the backend links by court and time; if it finds no match, a resend with the same `streamId` + `capturedAt` replaces instead of duplicating. The box sets `streamId` to `dropshot-box:<job id>` for that.
 - **Step 7 emails real people.** The first production send of a match is the go-live moment for its players. Test on staging only.
 
-## What the box keeps (never deleted by these programs)
+## What the box keeps
 
 All under `~/dropshot-tournament` on the Hello Padel box:
 
 | Kept | Where | Needed for |
 |------|-------|-----------|
-| Camera video, 10-minute files | `recordings/<court>/*.mkv` | re-running any stats step |
+| Camera video, 10-minute files | `recordings/<court>/*.mkv` | the stats steps that read video (median, people, tags). **Deleted** by ds-stats once every job reading a file has finished those steps, or a day after its recording ended if no job reads it (from 2026-11-29; each deletion noted in `stats-out/deleted-video.jsonl`) |
 | Every scoreboard change, as it arrived | `matches/events.jsonl` (append-only) | rebuilding the match list; recreating a match on staging |
 | The match list | `matches/matches.json`, `matches.txt` | jobs |
 | Per match: people found, pictures, stats, page | `stats-out/<job>/` (`people/`, `who/`, `whos-who.html`) | the slots; a person checking |
 | Per match: the match as the log saw it + its scoreboard changes | `stats-out/<job>/match.json` | step 1 on staging (recreate the match score by score), step 6 |
 | Per match: the exact request body, pictures, heatmaps, collage, slot notes | `stats-out/<job>/api/` (`payload.json`, `upload.json`, `player-*.jpg`, `heat-*.png`, `collage.jpg`, `slots.json`) | steps 4–5 |
 
-Every step writes its own outputs and leaves the earlier ones alone, so any step can be re-run (better team split, fixed slots) without losing what came before. A copy of everything except the video is pulled to the Mac while no court is live (`~/dropshot-stats-work/hello-padel-2026-11-22/`).
+Nothing else here is deleted by these programs. Every step writes its own outputs and leaves the earlier ones alone, so any step after the video ones can be re-run (better team split, fixed slots) without losing what came before. A copy of everything except the video is pulled to the Mac while no court is live (`~/dropshot-stats-work/hello-padel-2026-11-22/`).
 
 ## Testing the whole flow on staging (later)
 
@@ -52,7 +52,7 @@ Run on the box (the Cloudinary login and the venue key are in the streamer's `.e
 cd ~/dropshot-tournament
 node send_stats.mjs stats-out/<job> --env-file ~/Documents/drop-shot-streaming-scripts-ubuntu/.env                       # dry run: shows the server, writes api/request-production.json
 node send_stats.mjs stats-out/<job> --env-file …/.env --target production --send                                          # numbers + heatmaps
-node send_stats.mjs stats-out/<job> --env-file …/.env --target production --send --with-photos                            # + player photo strips and collage
+node send_stats.mjs stats-out/<job> --env-file …/.env --target production --send --no-photos                              # without the player photo strips and collage
 node send_stats.mjs stats-out/<job> --env-file …/.env --target staging --base-url https://<staging> --api-key-env <NAME> --match-id <uuid> --send
 ```
 
@@ -60,4 +60,4 @@ node send_stats.mjs stats-out/<job> --env-file …/.env --target staging --base-
 - Production goes only to the `.env`'s `BASE_URL` and refuses a staging host. Staging needs https, its own key (`--api-key-env`) and `--base-url`.
 - Staging tests need staging ids: the saved payload carries production venue/court ids; give the staging match with `--match-id` (or an edited copy of the payload).
 - Everything sent is written down in `api/sent-<target>.json` before and after it goes out (every attempt, the last good one, each uploaded picture). A resend reuses the uploads and replaces the record. After any send that may have been saved (good, 5xx, no answer), a different match, court or capturedAt is refused without `--new-record` (it would make a second record and email a second set of players). A job not ready to send needs `--force-not-ready`.
-- Photos of people only with `--with-photos`; pictures no longer sent are taken down after the next good send; a record refused for good (400/413/422) takes down only the pictures it newly put up.
+- Photos of people (player strips, collage) go by default since 29 Nov (players need them to tag themselves; Hamza); `--no-photos` leaves them out. Pictures no longer sent are taken down after the next good send; a record refused for good (400/413/422) takes down only the pictures it newly put up.

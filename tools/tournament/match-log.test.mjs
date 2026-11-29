@@ -280,3 +280,25 @@ test('a line cut off by a power cut does not swallow the next one', async () => 
   const lines = fs.readFileSync(path.join(out, 'events.jsonl'), 'utf8').trim().split('\n');
   assert.equal(JSON.parse(lines[2]).kind, 'START');
 });
+
+test('each match keeps the court id of its own rows (a relabel mid-file changes it)', () => {
+  // review 2026-11-29: every match used the label's FIRST id, so after a relabel the stats
+  // runner's court-id check compared the wrong id
+  const C2 = '1ffe7135-b170-49f4-a433-6218d88c07d0';
+  const ev = [
+    { ms: at(17, 59), kind: 'START' },
+    row(at(18, 0, 5), 'A & B', 'C & D'),
+    row(at(18, 2), 'A & B', 'C & D', '15', '00'),
+    row(at(18, 30), 'A & B', 'C & D', '00', '00', '6', '0'),
+    // relabel: the same label now carries the other court's rows
+    { ...row(at(18, 40), 'E & F', 'G & H'), court_id: C2 },
+    { ...row(at(18, 41), 'E & F', 'G & H', '15', '00'), court_id: C2 },
+  ];
+  const m = deriveMatches(ev, at(18, 45));
+  assert.deepEqual(m.map((x) => x.court_id), [C1, C2]);
+  assert.ok(!m[1].checks.some((c) => /court id changed/.test(c)));
+  // an id that changes while one match is open is flagged, and the match keeps its first id
+  const mid = deriveMatches([...ev.slice(0, 3), { ...row(at(18, 10), 'A & B', 'C & D', '30', '00'), court_id: C2 }], at(18, 20));
+  assert.equal(mid[0].court_id, C1);
+  assert.ok(mid[0].checks.some((c) => c.startsWith(`court id changed during this match (${C1} -> ${C2})`)), JSON.stringify(mid[0].checks));
+});

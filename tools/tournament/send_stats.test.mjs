@@ -128,13 +128,19 @@ test('pure parts: pictures, links, signature, where it may send', () => {
 
 test('a dry run sends nothing, names the server, writes the body; --send needs a target', async () => {
   const job = makeJob('court1-20261122-203300');
-  const { code, out } = await run([job]);
+  const { code, out } = await run([job, '--no-photos']);
   assert.equal(code, 0, out);
   assert.match(out, /DRY RUN/);
   assert.match(out, /to production at 127\.0\.0\.1:\d+/);
   assert.equal(seen.uploads.length + seen.posts.length, 0, 'a dry run touched the network');
   const body = JSON.parse(fs.readFileSync(path.join(job, 'api', 'request-production.json'), 'utf8'));
-  assert.ok(body.heatmapUrls.A && body.playerImageUrls === null && body.collageUrl === null, 'no photo links without --with-photos');
+  assert.ok(body.heatmapUrls.A && body.playerImageUrls === null && body.collageUrl === null, 'photo links with --no-photos');
+  // photos go by default (Hamza 2026-11-29): players need them to find themselves
+  const dflt = await run([job]);
+  assert.equal(dflt.code, 0, dflt.out);
+  const dbody = JSON.parse(fs.readFileSync(path.join(job, 'api', 'request-production.json'), 'utf8'));
+  assert.ok(dbody.playerImageUrls?.A && dbody.collageUrl, 'no photo links by default');
+  assert.equal(seen.uploads.length + seen.posts.length, 0, 'a dry run touched the network');
   noSecrets(job, out);
   const noTarget = await run([job, '--send']);
   assert.equal(noTarget.code, 2);
@@ -145,7 +151,7 @@ test('a dry run sends nothing, names the server, writes the body; --send needs a
 test('sending, resending, photos on then off, and a changed match refused', async () => {
   const job = makeJob('court1-20261122-210000');
   const n0 = seen.uploads.length;
-  const { code, out } = await run([job, '--target', 'production', '--send']);
+  const { code, out } = await run([job, '--target', 'production', '--send', '--no-photos']);
   assert.equal(code, 0, out);
   const ups = seen.uploads.slice(n0);
   assert.equal(ups.length, 4, 'only the 4 heatmaps (no photos)');
@@ -157,7 +163,7 @@ test('sending, resending, photos on then off, and a changed match refused', asyn
   assert.equal(post.body.playerImageUrls, null);
   assert.equal(sentOf(job).last_ok.reply.id, 'rec-1');
   // again: no new uploads, same links
-  const again = await run([job, '--target', 'production', '--send']);
+  const again = await run([job, '--target', 'production', '--send', '--no-photos']);
   assert.equal(again.code, 0, again.out);
   assert.equal(seen.uploads.length - n0, 4, 'a resend uploaded the same pictures again');
   assert.deepEqual(seen.posts.at(-1).body.heatmapUrls, post.body.heatmapUrls);
@@ -167,7 +173,7 @@ test('sending, resending, photos on then off, and a changed match refused', asyn
   assert.equal(seen.uploads.length - n0, 9);
   assert.match(seen.posts.at(-1).body.playerImageUrls.A, /production-playerImageUrls-A/);
   const d0 = seen.destroys.length;
-  const off = await run([job, '--target', 'production', '--send']);
+  const off = await run([job, '--target', 'production', '--send', '--no-photos']);
   assert.equal(off.code, 0, off.out);
   assert.equal(seen.destroys.length - d0, 5, 'photos switched off were left up');
   assert.ok(seen.destroys.slice(d0).every((d) => d.ok), 'a delete was not signed right (invalidate included)');
@@ -204,7 +210,7 @@ test('a refused resend never deletes a picture a saved record shows; a refused f
   const first = await run([job2, '--target', 'production', '--send']);
   backendStatus = 200;
   assert.equal(first.code, 5, first.out);
-  assert.equal(seen.destroys.length - d1, 4);
+  assert.equal(seen.destroys.length - d1, 9, '4 heatmaps + 4 player strips + collage (photos go by default)');
   assert.ok(seen.destroys.slice(d1).every((d) => d.ok));
   assert.deepEqual(sentOf(job2).uploaded, {});
 
@@ -215,7 +221,7 @@ test('a refused resend never deletes a picture a saved record shows; a refused f
   assert.equal((await run([job3, '--target', 'production', '--send'])).code, 5);
   backendStatus = 200;
   assert.equal(seen.destroys.length - d2, 0);
-  assert.equal(Object.keys(sentOf(job3).uploaded).length, 4);
+  assert.equal(Object.keys(sentOf(job3).uploaded).length, 9);
 });
 
 test('a run that dies halfway still writes down what it put up', async () => {
@@ -232,7 +238,7 @@ test('a run that dies halfway still writes down what it put up', async () => {
   const dead = await run([job2, '--target', 'production', '--send'], deadEnv);
   assert.equal(dead.code, 5, dead.out);
   assert.match(dead.out, /MAYBE SAVED: check the backend before resending\): no answer/);
-  assert.equal(Object.keys(sentOf(job2).uploaded).length, 4);
+  assert.equal(Object.keys(sentOf(job2).uploaded).length, 9);
   assert.equal(sentOf(job2).attempts.at(-1).http_status, null);
   assert.ok(sentOf(job2).attempts.at(-1).error);
   noSecrets(job2, dead.out);
@@ -267,7 +273,7 @@ test('a send that may have been saved (no answer, 5xx) still blocks a second rec
   // mixed: the first send got no answer (pictures listed, nothing saved for sure), the resend adds
   // photos and changes heat-A, and is refused for good: only the newly added photos come down
   const job3 = makeJob('court1-20261123-130000');
-  assert.equal((await run([job3, '--target', 'production', '--send'], deadEnv)).code, 5);
+  assert.equal((await run([job3, '--target', 'production', '--send', '--no-photos'], deadEnv)).code, 5);
   fs.writeFileSync(path.join(job3, 'api', 'heat-A.png'), 'heat A, changed');
   backendStatus = 400;
   const d0 = seen.destroys.length;
@@ -283,7 +289,7 @@ test('a send that may have been saved (no answer, 5xx) still blocks a second rec
   assert.equal((await run([job4, '--target', 'production', '--send', '--with-photos'])).code, 0);
   backendReply = { id: 'rec-2', liveMatchId: null, replaced: false };
   const d1 = seen.destroys.length;
-  const newRec = await run([job4, '--target', 'production', '--send']);
+  const newRec = await run([job4, '--target', 'production', '--send', '--no-photos']);
   backendReply = null;
   assert.equal(newRec.code, 0, newRec.out);
   assert.match(newRec.out, /made a NEW record/);

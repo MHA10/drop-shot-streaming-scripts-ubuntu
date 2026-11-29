@@ -3,8 +3,8 @@
 // Install on the box (as the box user, NOT inside the streamer's folder):
 //   mkdir -p ~/dropshot-tournament && copy recorder.mjs, match-log.mjs and this file there
 //   create ~/dropshot-tournament/cameras.env (chmod 600, never in git):
-//     CAM_URL_COURT1=rtsp://<login>@192.168.0.112:554/cam/realmonitor?channel=1&subtype=0
-//     CAM_URL_COURT2=rtsp://<login>@192.168.0.111:554/cam/realmonitor?channel=1&subtype=0
+//     CAM_URL_COURT1=rtsp://<login>@192.168.0.111:554/cam/realmonitor?channel=1&subtype=0
+//     CAM_URL_COURT2=rtsp://<login>@192.168.0.112:554/cam/realmonitor?channel=1&subtype=0
 //   cd ~/dropshot-tournament && pm2 start ecosystem.config.cjs
 //   Stats (ds-stats) also needs, in ~/dropshot-tournament: stats-runner.mjs, stats/ (the
 //   python steps, people-template.html, courts.json, models/yolo11s.pt and
@@ -29,9 +29,18 @@
 //   @reboot /home/hello-padel/dropshot-tournament/start-after-boot.sh >> /home/hello-padel/dropshot-tournament/boot-start.log 2>&1
 // (added 2026-11-23 after a power cut left them off for 3.5 hours)
 //
-// Courts (checked 2026-11-21 in the streamer's own logs and Supabase notes):
-//   court1 = a7139753-436c-4a37-8b54-292606e1eba4 ("production court")   camera 192.168.0.112
-//   court2 = 1ffe7135-b170-49f4-a433-6218d88c07d0 ("production court 2") camera 192.168.0.111
+// Courts: court1/court2 here = "Court 1"/"Court 2" in the owner portal and on Hassan's
+// stream pages (checked 2026-11-24 with the venue: the Court 2 stream's court id is a7139753,
+// and Court 1's board sends 1ffe7135). A label lives in three places that must change together:
+// its camera in ~/dropshot-tournament/cameras.env, its court id in BOTH ds-match-log's --court
+// below and stats/courts.json (court_id), and its outline in stats/courts.json (fitted on that
+// camera's picture). Stats are sent under the court id, so a camera paired with the other
+// court's id would put one court's players on the other court's page. (ds-stats refuses a
+// match whose two court ids disagree.)
+//   court1 = 1ffe7135-b170-49f4-a433-6218d88c07d0  camera 192.168.0.111
+//   court2 = a7139753-436c-4a37-8b54-292606e1eba4  camera 192.168.0.112
+// (Until 2026-11-24 15:38 the labels were the other way round: court1 = .112 / a7139753. Data
+// recorded before then is in ~/dropshot-tournament/archive-old-labels-2026-11-24/.)
 const HOME = process.env.HOME;
 const DIR = `${HOME}/dropshot-tournament`;
 
@@ -43,7 +52,9 @@ module.exports = {
       cwd: DIR,
       args: ['--env-file', `${DIR}/cameras.env`,
         '--camera', 'court1=CAM_URL_COURT1', '--camera', 'court2=CAM_URL_COURT2',
-        '--out', `${DIR}/recordings`, '--min-free-gb', '15', '--only-while-live',
+        // 20, not 15: stats keep working down to 15 GB and free video as they finish; the recorder
+        // must stop first or it starves them (stats-runner.mjs MIN_FREE_GB, 2026-11-29).
+        '--out', `${DIR}/recordings`, '--min-free-gb', '20', '--only-while-live',
         '--status', `${DIR}/STATUS.txt`, '--match-status', `${DIR}/matches/status.json`],
       autorestart: true,
       restart_delay: 5000,
@@ -56,8 +67,8 @@ module.exports = {
       script: `${DIR}/match-log.mjs`,
       cwd: DIR,
       args: ['--env-file', `${HOME}/Documents/drop-shot-streaming-scripts-ubuntu/.env`,
-        '--court', 'court1=a7139753-436c-4a37-8b54-292606e1eba4',
-        '--court', 'court2=1ffe7135-b170-49f4-a433-6218d88c07d0',
+        '--court', 'court1=1ffe7135-b170-49f4-a433-6218d88c07d0',
+        '--court', 'court2=a7139753-436c-4a37-8b54-292606e1eba4',
         '--out', `${DIR}/matches`],
       autorestart: true,
       restart_delay: 5000,
@@ -73,7 +84,10 @@ module.exports = {
       cwd: DIR,
       args: ['--root', DIR, '--env-file', `${DIR}/cameras.env`,
         '--camera', 'court1=CAM_URL_COURT1', '--camera', 'court2=CAM_URL_COURT2',
-        '--ground-env', `${HOME}/Documents/drop-shot-streaming-scripts-ubuntu/.env`],
+        '--ground-env', `${HOME}/Documents/drop-shot-streaming-scripts-ubuntu/.env`,
+        // Hamza 2026-11-29: delete each recording once every stats job reading it is done
+        // (rules in stats-runner.mjs; log in stats-out/deleted-video.jsonl).
+        '--delete-video-when-done'],
       autorestart: true,
       restart_delay: 5000,
       kill_timeout: 8000, // time to stop the running job (it carries on from its last step later)

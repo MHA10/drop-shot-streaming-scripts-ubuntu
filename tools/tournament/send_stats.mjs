@@ -23,10 +23,14 @@
  *   any send that may have been saved (good, 5xx, no answer, killed), a different match,
  *   court or capturedAt is refused without --new-record: it would make a second record and
  *   email a second set of players.
- * - Photos of people (player strips, the collage) go out only with --with-photos: a
- *   picture of a real person on a public link is a decision, not a default (rule from
- *   MatchStatsOutbox, Hamza 2026-10-23). Heatmaps and numbers always go. Pictures no longer
- *   sent (photos switched off, a slot gone) are taken down after the next good send.
+ * - Photos of people (player strips, the collage) go out by default: players need them to
+ *   find themselves when they tag ("annotate") a match, so the flow can't work end to end
+ *   without them (Hamza 2026-11-29: "we need to make it work end-to-end so we need to send the
+ *   photos"; Farooq asked for them). --no-photos leaves them out. Until 2026-11-29 they went
+ *   only with --with-photos (a real person's picture on a public link was a decision, not a
+ *   default: MatchStatsOutbox rule, Hamza 2026-10-23); that flag is still accepted. Heatmaps
+ *   and numbers always go. Pictures no longer sent (photos switched off, a slot gone) are
+ *   taken down after the next good send.
  * - A job not marked ready_to_send (slots.json) is refused unless --force-not-ready.
  *
  * ── WHY IT'S BUILT THIS WAY (change at your peril) ──
@@ -142,7 +146,7 @@ const sha256 = (file) => crypto.createHash('sha256').update(fs.readFileSync(file
 const safe = (s) => String(s).replace(/[^A-Za-z0-9_-]/g, '_');
 
 function parseArgs(argv) {
-  const a = { target: null, send: false, forceNotReady: false, newRecord: false, withPhotos: false, keyName: 'STREAMING_API_KEY', keyNameGiven: false };
+  const a = { target: null, send: false, forceNotReady: false, newRecord: false, withPhotos: true, keyName: 'STREAMING_API_KEY', keyNameGiven: false };
   for (let i = 0; i < argv.length; i++) {
     const k = argv[i];
     const v = () => { const x = argv[++i]; if (x === undefined) throw new Error(`${k} needs a value`); return x; };
@@ -152,14 +156,15 @@ function parseArgs(argv) {
     else if (k === '--api-key-env') { a.keyName = v(); a.keyNameGiven = true; }
     else if (k === '--match-id') a.matchId = v();
     else if (k === '--cloudinary-base') a.cloudBase = v(); // tests only
-    else if (k === '--with-photos') a.withPhotos = true;
+    else if (k === '--with-photos') a.withPhotos = true; // the default since 2026-11-29
+    else if (k === '--no-photos') a.withPhotos = false;
     else if (k === '--send') a.send = true;
     else if (k === '--force-not-ready') a.forceNotReady = true;
     else if (k === '--new-record') a.newRecord = true;
     else if (!a.job && !k.startsWith('--')) a.job = k;
     else throw new Error(`unknown option ${k}`);
   }
-  if (!a.job) throw new Error('usage: send_stats.mjs <job_dir> --env-file .env --target production|staging [--base-url URL --api-key-env NAME] [--match-id UUID] [--with-photos] [--send] [--force-not-ready] [--new-record]');
+  if (!a.job) throw new Error('usage: send_stats.mjs <job_dir> --env-file .env --target production|staging [--base-url URL --api-key-env NAME] [--match-id UUID] [--no-photos] [--send] [--force-not-ready] [--new-record]');
   if (a.send && !a.target) throw new Error('--send needs --target production or --target staging (production emails real players)');
   a.target ??= 'production';
   if (!['production', 'staging'].includes(a.target)) throw new Error('--target must be production or staging');
@@ -210,7 +215,7 @@ async function main() {
   console.log(`${a.send ? 'SENDING' : 'DRY RUN (nothing leaves the box; add --send to send)'}: ${slots.title ?? jobName}`);
   console.log(`  to ${a.target} at ${t.host}: POST /api/v1/padel-grounds/${payload.groundId}/courts/${payload.courtId}/stats`);
   console.log(`  slots ${Object.entries(payload.stats.players).map(([s, v]) => `${s}=${v.team}`).join(' ')}; capturedAt ${payload.capturedAt}; matchId ${a.matchId ?? 'none (the backend picks the match on that court at capturedAt)'}`);
-  console.log(`  pictures: ${pictures.map((p) => p.file).join(', ') || 'none'}${a.withPhotos ? '' : ' (no photos of people: add --with-photos)'}`);
+  console.log(`  pictures: ${pictures.map((p) => p.file).join(', ') || 'none'}${a.withPhotos ? '' : ' (no photos of people: --no-photos)'}`);
   if (slots.checks?.length) console.log(`  checks: ${slots.checks.join(' | ')}`);
   if (ledger.last_ok) console.log(`  sent before: ${ledger.last_ok.at} -> record ${ledger.last_ok.reply?.id ?? '?'}, match ${ledger.last_ok.reply?.liveMatchId ?? 'none'}`);
 

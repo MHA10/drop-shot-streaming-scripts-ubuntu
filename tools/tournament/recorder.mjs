@@ -421,7 +421,8 @@ const USAGE = `usage: recorder.mjs --env-file cameras.env --camera court1=CAM_UR
                    --out <folder> [--only-while-live] [--min-free-gb 15] [--segment-s 600]
                    [--status STATUS.txt] [--match-status matches/status.json] [--for <seconds>]
                    (tests: [--live-grace-s 120] [--stall-s 90] [--live-hint court1=@host])
-cameras.env holds one line per camera: CAM_URL_COURT1=rtsp://user:pass@192.168.0.112:554/...`;
+cameras.env holds one line per camera: CAM_URL_COURT1=rtsp://user:pass@<camera-ip>:554/...
+(which camera is which court: the Courts note in ecosystem.config.cjs)`;
 
 /** One recorder per folder: two would both write the same clock-named files. */
 const bootId = () => { try { return fs.readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim(); } catch { return ''; } };

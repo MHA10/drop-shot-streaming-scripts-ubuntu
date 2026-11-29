@@ -126,8 +126,12 @@ export function deriveMatches(events, nowMs = Date.now()) {
     if (!courts.has(label)) courts.set(label, { id, cur: null, prev: null, done: [] });
     return courts.get(label);
   };
+  // Each match keeps the court id of the row that opened it. The label's first id would be wrong
+  // for every match after a relabel, and the stats runner checks this id against courts.json
+  // (review 2026-11-29).
+  let rowCourtId = null;
   const open = (snap, ms) => ({ red_team: snap.red_team, blue_team: snap.blue_team, setAt: ms, namedAt: ms,
-    firstPoint: null, lastPoint: null, last: snap, closedAt: null, checks: new Set(), notes: new Set() });
+    firstPoint: null, lastPoint: null, last: snap, closedAt: null, checks: new Set(), notes: new Set(), courtId: rowCourtId });
   const close = (c, ms) => {
     if (!c.cur) return;
     c.cur.closedAt = ms;
@@ -155,6 +159,10 @@ export function deriveMatches(events, nowMs = Date.now()) {
       lostAt = null;
     } else if (e.kind === 'ROW') {
       const c = C(e.court, e.court_id);
+      rowCourtId = e.court_id ?? null;
+      if (c.cur && rowCourtId && c.cur.courtId && rowCourtId !== c.cur.courtId) {
+        c.cur.checks.add(`court id changed during this match (${c.cur.courtId} -> ${rowCourtId}): check which court it was`);
+      }
       const snap = snapOf(e);
       const prev = c.prev;
       c.prev = snap;
@@ -243,7 +251,7 @@ export function deriveMatches(events, nowMs = Date.now()) {
         }
       }
       out.push({
-        id: `${label}-${m.setAt}`, court: label, court_id: c.id, n: ++n,
+        id: `${label}-${m.setAt}`, court: label, court_id: m.courtId ?? c.id, n: ++n,
         state: endMs !== null ? 'ended' : m.firstPoint === null ? 'set' : 'playing', end_reason: endReason,
         start: isoLocal(startMs), end: endMs === null ? null : isoLocal(endMs), startMs, endMs,
         playing: endMs === null,

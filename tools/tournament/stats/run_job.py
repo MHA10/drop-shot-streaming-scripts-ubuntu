@@ -87,7 +87,7 @@ for name, share, cmd in STEPS:
             try:
                 LOG.write(line)
             except OSError:
-                pass  # disk full: keep the step going, the runner freezes everything below 25 GB anyway
+                pass  # disk full: keep the step going, the runner stops everything below 15 GB anyway
             m = re.match(r"\s*part (\d+): ([\d.]+) of", line)
             if name == "people" and m:
                 done_min = int(m.group(1)) * part_min + float(m.group(2))
