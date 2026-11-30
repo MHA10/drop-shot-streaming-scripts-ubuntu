@@ -393,6 +393,15 @@ class Application {
           supabaseListener.onTeamNames((courtId, red, blue) =>
             namesForwarder.handle(courtId, red, blue)
           );
+          supabaseListener.onCourtEnded((courtId) => namesForwarder.end(courtId));
+          // Confirm-and-resend: the board's own report confirms a send; traffic
+          // from the court's scoreboard is when an unconfirmed one is retried.
+          this.highlightSignalSource.onNamesConfirmed((courtId, a, b) =>
+            namesForwarder.onConfirmed(courtId, a, b)
+          );
+          this.highlightSignalSource.onCourtTraffic((courtId) =>
+            namesForwarder.onCourtTraffic(courtId)
+          );
           this.logger.info("Scoreboard names forwarding enabled");
         }
       } else {

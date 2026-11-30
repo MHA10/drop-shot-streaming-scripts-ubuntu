@@ -2,41 +2,58 @@ import { Logger } from "../interfaces/Logger";
 
 /** The one capability this needs from the court device (SerialHighlightListener). */
 export interface NamesSink {
+  /** Empty string = clear that side; the sink writes it as null (the protocol's clear). */
   sendNames(courtId: string, sideA: string, sideB: string): boolean;
 }
 
 /**
- * Sends a court's team names to its PHYSICAL scoreboard while its stream runs.
+ * Sends a court's team names to its PHYSICAL scoreboard while its stream runs,
+ * and makes sure they actually land.
  *
  * ── IN SIMPLE WORDS ──
  * The score_board row in Supabase already carries red_team / blue_team (the
- * overlay draws them). Whenever we see that row, we make the names safe for the
- * Arduino and send them down the ESP32 serial link — but only when they changed.
- * When the court's stream ends we send empty names, so the board goes back to
- * its normal display.
+ * overlay draws them). We keep, per court, the names the board SHOULD show and
+ * whether the board has CONFIRMED them. A send is confirmed when the court's
+ * ESP8266 reports "names written to arduino: A | B". Until then, each time we
+ * hear that court's scoreboard on the link we send again (rate-limited, capped).
+ * A row with no names is just "show no names" — sent once as a clear. When the
+ * court's stream ends we send a clear the same way.
  *
- * ── WHY THE DEDUPE (change at your peril) ──
+ * ── WHY CONFIRM-AND-RESEND (change at your peril) ──
+ * The names downlink has no ack of its own, and a send can vanish with no error
+ * here: a freshly reset ESP32 leader doesn't yet know which mesh node the court
+ * is on, drops the routing ("names command for unknown courtId"), and never
+ * pushes the names later on its own. Hearing the court's scoreboard proves the
+ * leader has now learned the route (it learns from that very packet), so that
+ * is exactly when a resend will get through. The same covers a closed port, a
+ * lost mesh packet, and a dropped ESP8266 log line.
+ *
+ * ── WHY THE DEDUPE ──
  * Every score the board reports is forwarded to the backend, which writes this
- * SAME row, so every point comes back to us as an UPDATE with the names
- * unchanged. Without dedupe every point would re-send names over the slowest,
- * most fragile hop in the system (the ESP8266↔Arduino SoftwareSerial link).
+ * SAME row, so every point comes back as an UPDATE with the names unchanged.
+ * Unchanged names are never re-sent from an UPDATE — only the confirm-and-
+ * resend path above repeats a send, and only until it is confirmed.
  *
- * ── WHY "SENT" IS ONLY MARKED ON A SUCCESSFUL WRITE ──
- * If the serial port is down, the names are not marked sent, so the next UPDATE
- * (the next point) tries again. No timers needed.
+ * ── WHY STATE IS NOT ASSUMED AFTER A RESTART ──
+ * This map lives in memory and is empty after every streamer restart (Hello
+ * Padel has near-daily power cuts). Nothing is skipped because it "was already
+ * sent": the first row seen for a court is always sent — including an empty
+ * row, which is what wipes names left over from before the restart.
  *
  * ── WHY THE SANITISING ──
- * The Arduino has 2KB of RAM and a 96-byte line buffer for "NAMES|<A>|<B>", an
- * ASCII-only panel font, and uses "|" as its field separator. Each side is
- * capped at MAX_NAME_CHARS so the whole line always fits ("NAMES|" + 40 + "|" +
- * 40 = 87).
+ * The Arduino has a 96-byte line buffer for "NAMES|<A>|<B>", an ASCII-only
+ * panel font, and uses "|" as its field separator. Each side is capped at
+ * MAX_NAME_CHARS so the line always fits ("NAMES|" + 40 + "|" + 40 = 87).
  *
  * ── DO NOT ──
  * - Do NOT throw. A names failure must never disturb the stream or overlay.
- * - Do NOT send the overlay's "TEAM A"/"TEAM B" placeholders: a missing name
- *   is sent as empty, which the board treats as "no names".
+ * - Do NOT send the overlay's "TEAM A"/"TEAM B" placeholders.
  */
 export const MAX_NAME_CHARS = 40;
+/** Minimum gap between resends of one unconfirmed send. */
+export const NAMES_RESEND_MIN_GAP_MS = 15_000;
+/** Give up on one unconfirmed send after this many attempts (until it changes). */
+export const NAMES_MAX_ATTEMPTS = 10;
 
 export function sanitizeScoreboardName(raw: string | null | undefined): string {
   if (typeof raw !== "string") return "";
@@ -49,59 +66,125 @@ export function sanitizeScoreboardName(raw: string | null | undefined): string {
     .trim();
 }
 
+interface CourtNamesState {
+  sideA: string;
+  sideB: string;
+  /** The board reported writing exactly these names. */
+  confirmed: boolean;
+  /** Set by end(): a clear for a stream that is over; forgotten once confirmed. */
+  ended: boolean;
+  attempts: number;
+  lastAttemptAtMs: number;
+}
+
 export class ScoreboardNamesForwarder {
-  /** Last pair successfully handed to the port, per court. */
-  private readonly lastSentByCourt = new Map<string, string>();
+  private readonly stateByCourt = new Map<string, CourtNamesState>();
 
   constructor(
     private readonly sink: NamesSink,
-    private readonly logger: Logger
+    private readonly logger: Logger,
+    private readonly now: () => number = Date.now
   ) {}
 
   /**
-   * Feed a court's current names. `red`/`blue` both null means the court's
-   * stream ended: clear the board (if we ever sent it anything).
+   * The court's current names from its score_board row. A missing (null) or
+   * blank name is simply "no name"; both empty sends a clear.
    */
   public handle(courtId: string, red: string | null, blue: string | null): void {
-    try {
-      if (red === null && blue === null) {
-        this.clear(courtId);
-        return;
-      }
-
+    this.guard(courtId, () => {
       const sideA = sanitizeScoreboardName(red);
       const sideB = sanitizeScoreboardName(blue);
-      const fingerprint = `${sideA}|${sideB}`;
+      const st = this.stateByCourt.get(courtId);
+      if (st && !st.ended && st.sideA === sideA && st.sideB === sideB) return;
+      this.setTarget(courtId, sideA, sideB, false);
+    });
+  }
 
-      // Empty names on a court's first update are still sent (as empty): if an
-      // earlier session crashed before clearing, the board is still showing
-      // the previous players and this is what wipes them.
-      if (this.lastSentByCourt.get(courtId) === fingerprint) return;
+  /** The court's stream is over: clear the board, and keep at it until confirmed. */
+  public end(courtId: string): void {
+    this.guard(courtId, () => this.setTarget(courtId, "", "", true));
+  }
 
-      if (this.sink.sendNames(courtId, sideA, sideB)) {
-        this.lastSentByCourt.set(courtId, fingerprint);
-        this.logger.info("Scoreboard names sent", { courtId, sideA, sideB });
-      } else {
-        this.logger.warn("Scoreboard names not sent: court device unavailable; will retry on next update", {
+  /**
+   * Traffic from the court's SCOREBOARD node reached us via the leader. That
+   * proves the leader can route to the court right now, so retry an
+   * unconfirmed send (rate-limited and capped).
+   */
+  public onCourtTraffic(courtId: string): void {
+    this.guard(courtId, () => {
+      const st = this.stateByCourt.get(courtId);
+      if (!st || st.confirmed) return;
+      if (st.attempts >= NAMES_MAX_ATTEMPTS) return;
+      if (this.now() - st.lastAttemptAtMs < NAMES_RESEND_MIN_GAP_MS) return;
+      this.attempt(courtId, st);
+      if (st.attempts >= NAMES_MAX_ATTEMPTS && !st.confirmed) {
+        this.logger.warn("Scoreboard names still unconfirmed; giving up until they change", {
           courtId,
+          sideA: st.sideA,
+          sideB: st.sideB,
+          attempts: st.attempts,
         });
       }
+    });
+  }
+
+  /** The court's ESP8266 reported writing these names to its Arduino. */
+  public onConfirmed(courtId: string, sideA: string, sideB: string): void {
+    this.guard(courtId, () => {
+      const st = this.stateByCourt.get(courtId);
+      if (!st || st.confirmed) return;
+      if (st.sideA !== sideA.trim() || st.sideB !== sideB.trim()) return; // stale ack
+      st.confirmed = true;
+      this.logger.info("Scoreboard names confirmed by court hardware", {
+        courtId,
+        sideA,
+        sideB,
+        attempts: st.attempts,
+      });
+      if (st.ended) this.stateByCourt.delete(courtId);
+    });
+  }
+
+  private setTarget(courtId: string, sideA: string, sideB: string, ended: boolean): void {
+    const st: CourtNamesState = {
+      sideA,
+      sideB,
+      confirmed: false,
+      ended,
+      attempts: 0,
+      lastAttemptAtMs: 0,
+    };
+    this.stateByCourt.set(courtId, st);
+    this.attempt(courtId, st);
+  }
+
+  private attempt(courtId: string, st: CourtNamesState): void {
+    st.attempts++;
+    st.lastAttemptAtMs = this.now();
+    const clearing = !st.sideA && !st.sideB;
+    if (this.sink.sendNames(courtId, st.sideA, st.sideB)) {
+      this.logger.info(clearing ? "Scoreboard names clear sent" : "Scoreboard names sent", {
+        courtId,
+        sideA: st.sideA,
+        sideB: st.sideB,
+        attempt: st.attempts,
+      });
+    } else {
+      this.logger.warn("Scoreboard names not sent: court device unavailable; will retry", {
+        courtId,
+        attempt: st.attempts,
+      });
+    }
+  }
+
+  private guard(courtId: string, fn: () => void): void {
+    try {
+      fn();
     } catch (error) {
       this.logger.warn("Scoreboard names forwarding errored", {
         courtId,
         error: error instanceof Error ? error.message : String(error),
       });
-    }
-  }
-
-  private clear(courtId: string): void {
-    if (!this.lastSentByCourt.has(courtId)) return;
-    // Forget the court either way: the next stream starts from a clean slate.
-    this.lastSentByCourt.delete(courtId);
-    if (this.sink.sendNames(courtId, "", "")) {
-      this.logger.info("Scoreboard names cleared", { courtId });
-    } else {
-      this.logger.warn("Scoreboard names not cleared: court device unavailable", { courtId });
     }
   }
 }

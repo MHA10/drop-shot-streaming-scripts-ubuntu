@@ -15,6 +15,7 @@ const {
   ScoreboardNamesForwarder,
   sanitizeScoreboardName,
   MAX_NAME_CHARS,
+  NAMES_MAX_ATTEMPTS,
 } = require("../dist/src/application/services/ScoreboardNamesForwarder.js");
 const { SupabaseListener } = require("../dist/src/infrastructure/listeners/SupabaseListener.js");
 const SupaMod = require("../dist/src/infrastructure/services/SupabaseService.js");
@@ -55,9 +56,16 @@ test("sanitize: ASCII only, no pipes, collapsed spaces, capped length", () => {
 
 // ── forwarder ───────────────────────────────────────────────────────────────
 
+// Forwarder with a controllable clock.
+function newForwarder(sink, log = fakeLogger()) {
+  const clock = { t: 1_000_000 };
+  const f = new ScoreboardNamesForwarder(sink, log, () => clock.t);
+  return { f, clock, log };
+}
+
 test("forwarder: sends once, skips identical repeats, re-sends on change", () => {
   const sink = fakeSink();
-  const f = new ScoreboardNamesForwarder(sink, fakeLogger());
+  const { f } = newForwarder(sink);
   f.handle(COURT, "Ali & Omar", "Sam & Bilal");
   f.handle(COURT, "Ali & Omar", "Sam & Bilal"); // a score UPDATE, names unchanged
   f.handle(COURT, " Ali  & Omar", "Sam & Bilal"); // same after sanitising
@@ -69,52 +77,114 @@ test("forwarder: sends once, skips identical repeats, re-sends on change", () =>
   ]);
 });
 
-test("forwarder: missing names are sent empty, never as placeholders", () => {
+test("forwarder: a row with no names clears once, never as placeholders (Hamza #2)", () => {
   const sink = fakeSink();
-  const f = new ScoreboardNamesForwarder(sink, fakeLogger());
-  f.handle(COURT, "", null);
+  const { f } = newForwarder(sink);
+  // Fresh forwarder = right after a streamer restart: nothing known about the
+  // board, so the empty row must still go out — that is what wipes old names.
+  f.handle(COURT, null, null);
+  f.handle(COURT, null, ""); // the next score UPDATE: same (empty) names
   assert.deepEqual(sink.sent, [[COURT, "", ""]]);
 });
 
-test("forwarder: clear sends empty names once, then forgets the court", () => {
+test("forwarder: a row's names going empty mid-stream clears the board", () => {
   const sink = fakeSink();
-  const f = new ScoreboardNamesForwarder(sink, fakeLogger());
+  const { f } = newForwarder(sink);
   f.handle(COURT, "Ali", "Sam");
-  f.handle(COURT, null, null);
-  f.handle(COURT, null, null); // second stop: nothing to clear
+  f.handle(COURT, null, null); // match ended: the row no longer has names
   assert.deepEqual(sink.sent, [
     [COURT, "Ali", "Sam"],
     [COURT, "", ""],
   ]);
-  // Next stream starts clean: the same names go out again.
-  f.handle(COURT, "Ali", "Sam");
-  assert.equal(sink.sent.length, 3);
 });
 
-test("forwarder: clear is a no-op for a court never sent anything", () => {
+test("forwarder: end() always clears, even with nothing known (restart), and the next stream starts fresh", () => {
   const sink = fakeSink();
-  const f = new ScoreboardNamesForwarder(sink, fakeLogger());
-  f.handle(COURT, null, null);
-  assert.equal(sink.sent.length, 0);
+  const { f } = newForwarder(sink);
+  f.end(COURT); // streamer restarted mid-stream, then the stream stopped
+  assert.deepEqual(sink.sent, [[COURT, "", ""]]);
+  f.onConfirmed(COURT, "", ""); // board confirmed: court forgotten
+  f.handle(COURT, "Ali", "Sam"); // next stream
+  assert.deepEqual(sink.sent.at(-1), [COURT, "Ali", "Sam"]);
 });
 
-test("forwarder: a failed write is not marked sent, so the next update retries", () => {
+test("forwarder: unconfirmed send is retried on the court's traffic (restart drop)", () => {
+  const sink = fakeSink();
+  const { f, clock } = newForwarder(sink);
+  f.handle(COURT, "Ali", "Sam"); // leader just reset: it can't route this yet
+  f.onCourtTraffic(COURT); // too soon after the send: no resend
+  assert.equal(sink.sent.length, 1);
+  clock.t += 15_000;
+  f.onCourtTraffic(COURT); // leader has now heard the court: resend
+  assert.equal(sink.sent.length, 2);
+  f.onConfirmed(COURT, "Ali", "Sam");
+  clock.t += 60_000;
+  f.onCourtTraffic(COURT); // confirmed: quiet from now on
+  assert.equal(sink.sent.length, 2);
+});
+
+test("forwarder: a failed write (port down) is retried on traffic, not marked done", () => {
   const sink = fakeSink({ ok: false });
-  const log = fakeLogger();
-  const f = new ScoreboardNamesForwarder(sink, log);
+  const { f, clock, log } = newForwarder(sink);
   f.handle(COURT, "Ali", "Sam");
   sink.ok = true;
-  f.handle(COURT, "Ali", "Sam");
+  clock.t += 15_000;
+  f.onCourtTraffic(COURT);
   assert.equal(sink.sent.length, 2);
   assert.ok(log.lines.some((l) => l.level === "warn"));
 });
 
+test("forwarder: an unconfirmed clear after end() is retried too, then forgotten", () => {
+  const sink = fakeSink();
+  const { f, clock } = newForwarder(sink);
+  f.handle(COURT, "Ali", "Sam");
+  f.onConfirmed(COURT, "Ali", "Sam");
+  f.end(COURT);
+  clock.t += 15_000;
+  f.onCourtTraffic(COURT);
+  assert.deepEqual(sink.sent.slice(1), [[COURT, "", ""], [COURT, "", ""]]);
+  f.onConfirmed(COURT, "", "");
+  clock.t += 15_000;
+  f.onCourtTraffic(COURT);
+  assert.equal(sink.sent.length, 3);
+});
+
+test("forwarder: a stale confirmation (old names) does not confirm the new ones", () => {
+  const sink = fakeSink();
+  const { f, clock } = newForwarder(sink);
+  f.handle(COURT, "Ali", "Sam");
+  f.handle(COURT, "Ali", "Zain");
+  f.onConfirmed(COURT, "Ali", "Sam"); // the earlier send's report
+  clock.t += 15_000;
+  f.onCourtTraffic(COURT);
+  assert.deepEqual(sink.sent.at(-1), [COURT, "Ali", "Zain"]);
+});
+
+test("forwarder: retries are capped, and a change restarts them", () => {
+  const sink = fakeSink();
+  const { f, clock } = newForwarder(sink);
+  f.handle(COURT, "Ali", "Sam");
+  for (let i = 0; i < 20; i++) {
+    clock.t += 15_000;
+    f.onCourtTraffic(COURT);
+  }
+  assert.equal(sink.sent.length, NAMES_MAX_ATTEMPTS);
+  f.handle(COURT, "Ali", "Zain");
+  assert.equal(sink.sent.length, NAMES_MAX_ATTEMPTS + 1);
+});
+
+test("forwarder: traffic for a court with nothing pending sends nothing", () => {
+  const sink = fakeSink();
+  const { f, clock } = newForwarder(sink);
+  clock.t += 60_000;
+  f.onCourtTraffic(COURT);
+  assert.equal(sink.sent.length, 0);
+});
+
 test("forwarder: never throws, even if the sink does", () => {
-  const f = new ScoreboardNamesForwarder(
-    { sendNames() { throw new Error("boom"); } },
-    fakeLogger()
-  );
+  const { f } = newForwarder({ sendNames() { throw new Error("boom"); } });
   assert.doesNotThrow(() => f.handle(COURT, "Ali", "Sam"));
+  assert.doesNotThrow(() => f.end(COURT));
 });
 
 // ── SupabaseListener raw-names hook ────────────────────────────────────────
@@ -165,26 +235,31 @@ async function quietly(fn) {
   }
 }
 
-test("listener: emits row names on subscribe, raw names on UPDATE, null on unsubscribe", () => quietly(async () => {
+test("listener: row names on subscribe and UPDATE; stream end is a separate signal", () => quietly(async () => {
   const l = newListener(fakeService({ red_team: "Ali & Omar", blue_team: "Sam & Bilal" }));
   const seen = [];
+  const ended = [];
   l.onTeamNames((c, r, b) => seen.push([c, r, b]));
+  l.onCourtEnded((c) => ended.push(c));
 
   l.subscribeToCourt(COURT);
   await tick();
-  // An UPDATE with no team columns must not turn into "TEAM A"/"TEAM B".
+  // An UPDATE with no team columns is "no names" (null), never "TEAM A"/"TEAM B",
+  // and never mistaken for the stream ending.
   l.handleAllEvents({
     new: { court_id: COURT, red_score: "15", blue_score: "0", red_games: "0", blue_games: "0" },
   });
   await l.writeChainByCourt.get(COURT); // let the overlay render finish
+  assert.deepEqual(ended, []);
   await l.unsubscribeFromCourt(COURT);
 
   assert.deepEqual(seen, [
     [COURT, "Ali & Omar", "Sam & Bilal"],
     [COURT, null, null],
-    [COURT, null, null],
   ]);
+  assert.deepEqual(ended, [COURT]);
 }));
+
 
 test("listener: no names listener means no extra Supabase read and nothing breaks", () => quietly(async () => {
   let reads = 0;
@@ -213,21 +288,52 @@ test("listener: a throwing names listener cannot break the overlay path", () => 
 
 // ── SerialHighlightListener ────────────────────────────────────────────────
 
-test("serial: sendNames writes one JSON line to an open port, false when closed", () => {
+test("serial: sendNames writes one JSON line to an open port; empty side is null (Hamza #1)", () => {
   const l = new SerialHighlightListener("auto", 115200, fakeLogger());
   assert.equal(l.sendNames(COURT, "A", "B"), false); // no port yet
 
   const writes = [];
   l.port = { isOpen: true, write(data, cb) { writes.push(data); cb && cb(); } };
   assert.equal(l.sendNames(COURT, "Ali & Omar", "Sam"), true);
-  assert.equal(writes.length, 1);
-  assert.ok(writes[0].endsWith("\n"));
+  assert.equal(l.sendNames(COURT, "", ""), true);
+  assert.ok(writes.every((w) => w.endsWith("\n")));
   assert.deepEqual(JSON.parse(writes[0]), {
     type: "names", courtId: COURT, sideA: "Ali & Omar", sideB: "Sam",
+  });
+  // The documented clear: sideA/sideB null, not "".
+  assert.deepEqual(JSON.parse(writes[1]), {
+    type: "names", courtId: COURT, sideA: null, sideB: null,
   });
 
   l.port = { isOpen: false, write() { throw new Error("must not write"); } };
   assert.equal(l.sendNames(COURT, "A", "B"), false);
+});
+
+test("serial: court traffic is reported for scoreboard packets, not button or leader packets", () => {
+  const l = new SerialHighlightListener("auto", 115200, fakeLogger());
+  const seen = [];
+  l.onCourtTraffic((c) => seen.push(c));
+  l.handleLine(JSON.stringify({ type: "heartbeat", source: "ESP8266", courtId: COURT }));
+  l.handleLine(JSON.stringify({ type: "score", courtId: COURT, scoreA: "15", scoreB: "0" }));
+  l.handleLine(JSON.stringify({ type: "heartbeat", source: "BUTTON", courtId: COURT }));
+  l.handleLine(JSON.stringify({ type: "heartbeat", source: "ESP32" }));
+  assert.deepEqual(seen, [COURT, COURT]);
+});
+
+test("serial: the ESP8266's 'names written' report becomes a confirmation", () => {
+  const l = new SerialHighlightListener("auto", 115200, fakeLogger());
+  const confirmed = [];
+  l.onNamesConfirmed((c, a, b) => confirmed.push([c, a, b]));
+  const log = (source, message) =>
+    l.handleLine(JSON.stringify({ type: "log", source, courtId: COURT, level: "info", message }));
+  log("ESP8266", "names written to arduino: ALI & OMAR | SAM");
+  log("ESP8266", "names written to arduino:  | "); // a clear
+  log("ESP8266", "arduino names diverged (it likely reset) - rewrote: A | B"); // not an ack
+  log("ARDUINO", "namesOk=1|namesBad=0|A=ALI|B=SAM"); // not an ack
+  assert.deepEqual(confirmed, [
+    [COURT, "ALI & OMAR", "SAM"],
+    [COURT, "", ""],
+  ]);
 });
 
 test("serial: names log packets from the boards are surfaced; other logs stay quiet", () => {

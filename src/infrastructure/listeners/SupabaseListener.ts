@@ -24,12 +24,13 @@ export class SupabaseListener {
   // Serialising per court means two writes can never touch the temp file at once,
   // and scores always land in order (no older score overwriting a newer one).
   private writeChainByCourt: Map<string, Promise<void>> = new Map();
-  // Optional consumer of the RAW team-name columns (no "TEAM A"/"TEAM B"
-  // placeholders), used to send names to the physical scoreboard. null names =
-  // the court's subscription ended, so the board should be cleared.
+  // Optional consumers for sending names to the physical scoreboard: the RAW
+  // team-name columns (null = column missing/not text, never a "TEAM A"
+  // placeholder), and — separately — the end of a court's subscription.
   private teamNamesListener:
     | ((courtId: string, red: string | null, blue: string | null) => void)
     | null = null;
+  private courtEndedListener: ((courtId: string) => void) | null = null;
 
   constructor(channelName: string, tableName: string) {
     this.supabaseService = SupabaseService.getInstance();
@@ -40,14 +41,20 @@ export class SupabaseListener {
   }
 
   /**
-   * Receive each court's raw team names: on subscribe (from the current row),
-   * on every UPDATE, and once with (null, null) when the court unsubscribes.
-   * The overlay is unaffected; a throwing listener is caught and logged.
+   * Receive each court's raw team names: on subscribe (from the current row)
+   * and on every UPDATE. A missing name arrives as null — it means "no name",
+   * NOT "stream ended" (that is onCourtEnded). The overlay is unaffected; a
+   * throwing listener is caught and logged.
    */
   public onTeamNames(
     listener: (courtId: string, red: string | null, blue: string | null) => void,
   ): void {
     this.teamNamesListener = listener;
+  }
+
+  /** Called once when a court's subscription ends (its stream stopped). */
+  public onCourtEnded(listener: (courtId: string) => void): void {
+    this.courtEndedListener = listener;
   }
 
   private emitTeamNames(courtId: string, red: unknown, blue: unknown): void {
@@ -155,7 +162,13 @@ export class SupabaseListener {
 
     // The stream is over: clear the names off the physical scoreboard so the
     // next booking never shows the previous players.
-    this.emitTeamNames(courtId, null, null);
+    if (this.courtEndedListener) {
+      try {
+        this.courtEndedListener(courtId);
+      } catch (err) {
+        console.error(`❌ Court-ended listener failed for court ${courtId}:`, err);
+      }
+    }
   }
 
   /**
