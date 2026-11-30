@@ -145,6 +145,31 @@ export class SerialHighlightListener
     this.on("score", listener);
   }
 
+  /** See HighlightSignalSource.sendNames. */
+  public sendNames(courtId: string, sideA: string, sideB: string): boolean {
+    const port = this.port;
+    if (!port || !port.isOpen) return false;
+    try {
+      const line = JSON.stringify({ type: "names", courtId, sideA, sideB });
+      // The leader reads newline-terminated JSON (esp32-leader handleSerialDownlink).
+      port.write(line + "\n", (err) => {
+        if (err) {
+          this.logger.warn("Scoreboard names write failed", {
+            courtId,
+            error: err.message,
+          });
+        }
+      });
+      return true;
+    } catch (error) {
+      this.logger.warn("Scoreboard names write threw", {
+        courtId,
+        error: error instanceof Error ? error.message : String(error),
+      });
+      return false;
+    }
+  }
+
   public start(): void {
     if (this.started) return;
     this.started = true;
@@ -336,6 +361,21 @@ export class SerialHighlightListener
     // right to add more. Four exist today: score, button, heartbeat, log.
     if (type === "score") {
       this.handleScore(msg);
+      return;
+    }
+    // Board-side names diagnostics ("names written to arduino: A | B", the
+    // Arduino's namesOk/namesBad counters, court-isolation rejections). The
+    // names path has no ack, so these log lines are the only confirmation the
+    // downlink landed — surface them; every other log packet stays ignored.
+    if (type === "log") {
+      const message = typeof msg.message === "string" ? msg.message : "";
+      if (/names/i.test(message)) {
+        this.logger.info("Scoreboard names report from court hardware", {
+          courtId: typeof msg.courtId === "string" ? msg.courtId : undefined,
+          source: typeof msg.source === "string" ? msg.source : undefined,
+          message,
+        });
+      }
       return;
     }
     if (type !== "button") return;

@@ -115,4 +115,16 @@ export interface HighlightSignalSource {
    * follow-up, deliberately kept out of this change to keep the diff reviewable.)
    */
   onScore(listener: (signal: CourtScoreSignal) => void): void;
+
+  /**
+   * Send a court's team names DOWN to its physical scoreboard, as one
+   * `{"type":"names",...}` line. The ESP32 leader routes it to that court's
+   * ESP8266, which hands it to the Arduino. Empty strings clear the names.
+   *
+   * Returns true only when the line was handed to an open port; false when
+   * there is no port (unplugged, reconnecting). Never throws. Delivery past the
+   * leader is best-effort with no ack — the leader caches the names and boards
+   * re-request them after a reboot, so one successful write is enough.
+   */
+  sendNames(courtId: string, sideA: string, sideB: string): boolean;
 }
