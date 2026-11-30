@@ -145,6 +145,48 @@ export class SerialHighlightListener
     this.on("score", listener);
   }
 
+  public onCourtTraffic(listener: (courtId: string) => void): void {
+    this.on("courtTraffic", listener);
+  }
+
+  public onNamesConfirmed(
+    listener: (courtId: string, sideA: string, sideB: string) => void
+  ): void {
+    this.on("namesConfirmed", listener);
+  }
+
+  /** See HighlightSignalSource.sendNames. */
+  public sendNames(courtId: string, sideA: string, sideB: string): boolean {
+    const port = this.port;
+    if (!port || !port.isOpen) return false;
+    try {
+      // An empty side goes out as null: that is the protocol's documented clear
+      // (STREAMER_INTEGRATION.md, "send sideA/sideB as null or omit them").
+      const line = JSON.stringify({
+        type: "names",
+        courtId,
+        sideA: sideA === "" ? null : sideA,
+        sideB: sideB === "" ? null : sideB,
+      });
+      // The leader reads newline-terminated JSON (esp32-leader handleSerialDownlink).
+      port.write(line + "\n", (err) => {
+        if (err) {
+          this.logger.warn("Scoreboard names write failed", {
+            courtId,
+            error: err.message,
+          });
+        }
+      });
+      return true;
+    } catch (error) {
+      this.logger.warn("Scoreboard names write threw", {
+        courtId,
+        error: error instanceof Error ? error.message : String(error),
+      });
+      return false;
+    }
+  }
+
   public start(): void {
     if (this.started) return;
     this.started = true;
@@ -332,10 +374,45 @@ export class SerialHighlightListener
       });
     }
 
+    // COURT TRAFFIC: a court-tagged packet from the court's SCOREBOARD node
+    // (anything but the push-button node). The leader learns courtId → mesh
+    // node from exactly these packets before relaying them, so once we see one
+    // the leader can route a names command to that court. Used to resend names
+    // a freshly reset leader could not route yet.
+    const source = typeof msg.source === "string" ? msg.source : "";
+    if (typeof msg.courtId === "string" && msg.courtId && source !== "BUTTON") {
+      this.emit("courtTraffic", msg.courtId);
+    }
+
     // Switch on `type` and IGNORE unknown types — the protocol reserves the
     // right to add more. Four exist today: score, button, heartbeat, log.
     if (type === "score") {
       this.handleScore(msg);
+      return;
+    }
+    // Board-side names diagnostics ("names written to arduino: A | B", the
+    // Arduino's namesOk/namesBad counters, court-isolation rejections). The
+    // names path has no ack, so these log lines are the only confirmation the
+    // downlink landed — surface them; every other log packet stays ignored.
+    if (type === "log") {
+      const message = typeof msg.message === "string" ? msg.message : "";
+      if (/names/i.test(message)) {
+        const courtId = typeof msg.courtId === "string" ? msg.courtId : undefined;
+        this.logger.info("Scoreboard names report from court hardware", {
+          courtId,
+          source: source || undefined,
+          message,
+        });
+        // The ESP8266's own confirmation, verbatim from esp8266.ino:
+        //   "names written to arduino: " + sideA + " | " + sideB
+        // Names never contain "|" (the forwarder strips it), so the split is
+        // unambiguous. Its reconciliation rewrite uses a different message
+        // and is deliberately not treated as a confirmation.
+        const m = /^names written to arduino: (.*) \| (.*)$/.exec(message);
+        if (m && courtId && source === "ESP8266") {
+          this.emit("namesConfirmed", courtId, m[1], m[2]);
+        }
+      }
       return;
     }
     if (type !== "button") return;

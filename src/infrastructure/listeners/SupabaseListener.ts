@@ -24,6 +24,13 @@ export class SupabaseListener {
   // Serialising per court means two writes can never touch the temp file at once,
   // and scores always land in order (no older score overwriting a newer one).
   private writeChainByCourt: Map<string, Promise<void>> = new Map();
+  // Optional consumers for sending names to the physical scoreboard: the RAW
+  // team-name columns (null = column missing/not text, never a "TEAM A"
+  // placeholder), and — separately — the end of a court's subscription.
+  private teamNamesListener:
+    | ((courtId: string, red: string | null, blue: string | null) => void)
+    | null = null;
+  private courtEndedListener: ((courtId: string) => void) | null = null;
 
   constructor(channelName: string, tableName: string) {
     this.supabaseService = SupabaseService.getInstance();
@@ -31,6 +38,59 @@ export class SupabaseListener {
     this.tableName = tableName;
     this.enabled = this.supabaseService.isEnabled();
     this.scoreImageDir = path.resolve("./public/overlays");
+  }
+
+  /**
+   * Receive each court's raw team names: on subscribe (from the current row)
+   * and on every UPDATE. A missing name arrives as null — it means "no name",
+   * NOT "stream ended" (that is onCourtEnded). The overlay is unaffected; a
+   * throwing listener is caught and logged.
+   */
+  public onTeamNames(
+    listener: (courtId: string, red: string | null, blue: string | null) => void,
+  ): void {
+    this.teamNamesListener = listener;
+  }
+
+  /** Called once when a court's subscription ends (its stream stopped). */
+  public onCourtEnded(listener: (courtId: string) => void): void {
+    this.courtEndedListener = listener;
+  }
+
+  private emitTeamNames(courtId: string, red: unknown, blue: unknown): void {
+    if (!this.teamNamesListener) return;
+    try {
+      this.teamNamesListener(
+        courtId,
+        typeof red === "string" ? red : null,
+        typeof blue === "string" ? blue : null,
+      );
+    } catch (err) {
+      console.error(`❌ Team names listener failed for court ${courtId}:`, err);
+    }
+  }
+
+  /**
+   * Realtime only delivers UPDATEs, so names already on the row when a stream
+   * starts would otherwise wait for the first score change. Read them once.
+   * Fail-soft: any error just means the first UPDATE delivers them instead.
+   */
+  private async fetchInitialTeamNames(courtId: string): Promise<void> {
+    if (!this.teamNamesListener) return;
+    try {
+      const client = this.supabaseService.getClient?.();
+      if (!client) return;
+      const { data, error } = await client
+        .from(this.tableName)
+        .select("red_team, blue_team")
+        .eq("court_id", courtId)
+        .maybeSingle();
+      if (error || !data) return;
+      const row = data as Record<string, unknown>;
+      this.emitTeamNames(courtId, row["red_team"], row["blue_team"]);
+    } catch (err) {
+      console.error(`❌ Initial team names fetch failed for court ${courtId}:`, err);
+    }
   }
 
   /**
@@ -69,6 +129,8 @@ export class SupabaseListener {
       "public",
       filter
     );
+
+    void this.fetchInitialTeamNames(courtId);
   }
 
   /**
@@ -97,6 +159,16 @@ export class SupabaseListener {
     // file, which is exactly the race this PR removes. The chain cleans itself up once
     // it drains (see enqueueScoreWrite), so there is nothing to free here.
     this.lastRenderedTextByCourt.delete(courtId);
+
+    // The stream is over: clear the names off the physical scoreboard so the
+    // next booking never shows the previous players.
+    if (this.courtEndedListener) {
+      try {
+        this.courtEndedListener(courtId);
+      } catch (err) {
+        console.error(`❌ Court-ended listener failed for court ${courtId}:`, err);
+      }
+    }
   }
 
   /**
@@ -104,6 +176,12 @@ export class SupabaseListener {
    */
   private handleAllEvents(payload: any): void {
     console.log("✏️  UPDATE event received");
+    const record = payload?.new;
+    if (record && typeof record["court_id"] === "string") {
+      // Raw columns, not extractScore's display placeholders. Independent of
+      // the score fields: a row with names but a malformed score still counts.
+      this.emitTeamNames(record["court_id"], record["red_team"], record["blue_team"]);
+    }
     const score = this.extractScore(payload.new);
     if (!score) {
       return;

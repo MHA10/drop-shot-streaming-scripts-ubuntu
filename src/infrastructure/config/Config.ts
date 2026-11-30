@@ -137,6 +137,11 @@ export interface AppConfig {
     // without recording highlight reels, or vice versa. The serial port is
     // opened if EITHER is on — one device, one reader.
     scoreForwardingEnabled: boolean;
+    // Send each running court's team names (red_team/blue_team on its
+    // score_board row) down to the physical scoreboard. Per ground, off by
+    // default: a venue opts in once its scoreboard firmware shows names.
+    // Also opens the serial port, like the two flags above.
+    sendNamesEnabled: boolean;
   };
   environment: string;
 }
@@ -314,6 +319,8 @@ export class Config {
       esp32: {
         scoreForwardingEnabled:
           this.getEnvVar("ESP32_SCORE_FORWARDING_ENABLED", "false") === "true",
+        sendNamesEnabled:
+          this.getEnvVar("ESP32_SEND_NAMES_ENABLED", "false") === "true",
       },
       environment: this.getEnvVar("NODE_ENV", "development"),
     };

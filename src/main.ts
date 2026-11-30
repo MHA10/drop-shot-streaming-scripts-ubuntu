@@ -13,6 +13,7 @@ import { StartStreamUseCase } from "./application/use-cases/StartStreamUseCase";
 import { StopStreamUseCase } from "./application/use-cases/StopStreamUseCase";
 import { StreamManagerService } from "./application/services/StreamManagerService";
 import { HttpClient } from "./application/services/HttpClient";
+import { ScoreboardNamesForwarder } from "./application/services/ScoreboardNamesForwarder";
 import { RemoteLogger } from "./infrastructure/logging/RemoteLogger";
 import { SupabaseService } from "./infrastructure/services/SupabaseService";
 import { SupabaseListener } from "./infrastructure/listeners/SupabaseListener";
@@ -164,10 +165,14 @@ class Application {
 
       // ONE device, ONE reader. The ESP32 carries both the highlight button and
       // the score packets, and a serial port can only be held by one consumer —
-      // so the listener is opened when EITHER feature is on, and each subscribes
-      // to the events it cares about. With both off, nothing is opened at all
+      // so the listener is opened when ANY feature is on, and each subscribes
+      // to the events it cares about. With all off, nothing is opened at all
       // and the box has zero new runtime behaviour.
-      if (highlightConfig.enabled || esp32Config.scoreForwardingEnabled) {
+      if (
+        highlightConfig.enabled ||
+        esp32Config.scoreForwardingEnabled ||
+        esp32Config.sendNamesEnabled
+      ) {
         this.highlightSignalSource = new SerialHighlightListener(
           highlightConfig.serialPortPath,
           highlightConfig.serialBaudRate,
@@ -376,6 +381,29 @@ class Application {
           supabaseConfig.tableName
         );
         this.logger.info("SupabaseListener initialized");
+
+        // Team names → physical scoreboard. Rides the existing per-court
+        // subscription, so names flow only while that court's stream runs with
+        // the scorecard on — the same condition as the overlay.
+        if (config.get().esp32.sendNamesEnabled && this.highlightSignalSource) {
+          const namesForwarder = new ScoreboardNamesForwarder(
+            this.highlightSignalSource,
+            this.logger
+          );
+          supabaseListener.onTeamNames((courtId, red, blue) =>
+            namesForwarder.handle(courtId, red, blue)
+          );
+          supabaseListener.onCourtEnded((courtId) => namesForwarder.end(courtId));
+          // Confirm-and-resend: the board's own report confirms a send; traffic
+          // from the court's scoreboard is when an unconfirmed one is retried.
+          this.highlightSignalSource.onNamesConfirmed((courtId, a, b) =>
+            namesForwarder.onConfirmed(courtId, a, b)
+          );
+          this.highlightSignalSource.onCourtTraffic((courtId) =>
+            namesForwarder.onCourtTraffic(courtId)
+          );
+          this.logger.info("Scoreboard names forwarding enabled");
+        }
       } else {
         this.logger.info("Supabase is disabled via configuration");
       }

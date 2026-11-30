@@ -115,4 +115,30 @@ export interface HighlightSignalSource {
    * follow-up, deliberately kept out of this change to keep the diff reviewable.)
    */
   onScore(listener: (signal: CourtScoreSignal) => void): void;
+
+  /**
+   * Send a court's team names DOWN to its physical scoreboard, as one
+   * `{"type":"names",...}` line. The ESP32 leader routes it to that court's
+   * ESP8266, which hands it to the Arduino. An empty side is written as null,
+   * the protocol's clear.
+   *
+   * Returns true only when the line was handed to an open port; false when
+   * there is no port (unplugged, reconnecting). Never throws. Delivery past the
+   * leader is best-effort: watch onNamesConfirmed for the board's report, and
+   * onCourtTraffic for when a resend can be routed.
+   */
+  sendNames(courtId: string, sideA: string, sideB: string): boolean;
+
+  /**
+   * A court-tagged packet arrived from that court's SCOREBOARD node (not its
+   * push-button node). The leader learns a court's route from these packets,
+   * so after one, a names command for that court can be delivered.
+   */
+  onCourtTraffic(listener: (courtId: string) => void): void;
+
+  /**
+   * The court's ESP8266 reported writing these names to its Arduino
+   * ("names written to arduino: A | B"). Empty strings = names cleared.
+   */
+  onNamesConfirmed(listener: (courtId: string, sideA: string, sideB: string) => void): void;
 }
