@@ -73,6 +73,29 @@ import { Logger } from "../../application/interfaces/Logger";
  * (4 missed heartbeats), close it and reopen it via the normal reconnect path.
  * Repeated silent reopens back off (doubling, capped) so a non-ESP32 serial
  * device on the box doesn't churn forever; any valid line resets it.
+ *
+ * ── WHAT IT LOGS ABOUT THE BOARDS (Hassan 2026-11-30) ──
+ * "Scoreboard & button logs are never logged, there is no way to know if
+ * they're connected / working, or not." Until then only the FIRST line after
+ * silence and button presses were logged, so a scoreboard (ARDUINO), its relay
+ * (ESP8266) or a button node could be dead for hours with nothing in the log.
+ * Now, kept small because every line is also shipped to the backend:
+ * - a board (source + courtId) appearing, or coming back after BOARD_QUIET_MS:
+ *   "ESP32 board seen"; one that stops heart-beating: "ESP32 board went quiet";
+ * - every score that differs from that court's last one ("ESP32 score
+ *   received"); the board resends its score every few seconds, repeats are
+ *   only counted;
+ * - every `log` packet from the boards (identical repeats within a minute are
+ *   counted, not repeated; at most 5 lines per board per minute and 60 per
+ *   hour, the rest counted in the summary), except names lines: those keep
+ *   their own "Scoreboard names report from court hardware" line, every one,
+ *   because they are the only trace a names send landed (see handleNamesReport);
+ * - a board that keeps coming and going (3 quiet spells in an hour) is then
+ *   only listed as flapping in the summary;
+ * - nothing is called quiet while the USB port itself is down;
+ * - once a minute while the port is open, a count of what each board sent
+ *   ("ESP32 serial summary"): a board missing from it is not talking.
+ * Heartbeats themselves (every 5 s per board) are only counted.
  */
 
 // The ESP32 heartbeats every 5s (esp32-leader.ino). Allow ~3 missed beats
@@ -89,6 +112,25 @@ const OPEN_GRACE_MS = 7_000;
 const SILENCE_REOPEN_MS = 20_000;
 const SILENCE_REOPEN_MAX_MS = 5 * 60_000;
 const SILENCE_CHECK_MS = 5_000;
+
+// Board logging (see class doc): a board is "quiet" after this long without a
+// heartbeat (6 missed 5 s beats), and the per-board count is logged this often.
+const BOARD_QUIET_MS = 30_000;
+const SUMMARY_EVERY_MS = 60_000;
+// An identical `log` packet from the same board is printed at most this often,
+// and one board prints at most this many log lines per summary period and per
+// hour (a faulty wire can make a board send a distinct garbage line every few ms;
+// every printed line is also shipped to the backend: at most ~1,400 a day per
+// board). The rest is counted in the summary.
+const LOG_REPEAT_MS = 60_000;
+const LOGS_PER_BOARD_PER_PERIOD = 5;
+const LOGS_PER_BOARD_PER_HOUR = 60;
+const HOUR_MS = 60 * 60_000;
+// A board that goes quiet this many times within FLAP_WINDOW_MS (e.g. a
+// neighbour court's node at the edge of mesh range) stops getting seen/quiet
+// lines; it is listed as flapping in the summary instead.
+const FLAPS_BEFORE_MUTE = 3;
+const FLAP_WINDOW_MS = 60 * 60_000;
 
 // Reconnect backoff bounds (mirror NodeSSEService.scheduleRetry).
 const RECONNECT_BASE_MS = 1_000;
@@ -112,6 +154,14 @@ export class SerialHighlightListener
   private watchdogTimer: NodeJS.Timeout | null = null;
   private silentReopens = 0;
   private openPath = "";
+  // Board logging state (see class doc).
+  private boards = new Map<string, { source: string; courtId?: string; lastMs: number; quiet: boolean; quietAt: number[] }>();
+  private logsThisPeriod = new Map<string, number>();
+  private logsThisHour = new Map<string, { since: number; n: number }>();
+  private lastScoreTextByCourt = new Map<string, string>();
+  private lastLogAtByText = new Map<string, number>();
+  private counts = this.emptyCounts();
+  private lastSummaryAtMs = Date.now();
 
   // Native serial libs, lazily required in start(). Null when unavailable, in
   // which case the listener is inert and isDevicePresent() stays false.
@@ -127,8 +177,8 @@ export class SerialHighlightListener
     // exercised on a box without the ESP32 button hardware.
     private readonly forcePresent: boolean = false,
     private readonly triggerFile: string = "",
-    // Watchdog timings; overridable for tests only.
-    private readonly watchdog: { silenceMs: number; maxSilenceMs: number; checkMs: number } = {
+    // Watchdog and board-logging timings; overridable for tests only.
+    private readonly watchdog: { silenceMs: number; maxSilenceMs: number; checkMs: number; quietMs?: number; summaryMs?: number } = {
       silenceMs: SILENCE_REOPEN_MS,
       maxSilenceMs: SILENCE_REOPEN_MAX_MS,
       checkMs: SILENCE_CHECK_MS,
@@ -204,7 +254,7 @@ export class SerialHighlightListener
       return;
     }
 
-    this.watchdogTimer = setInterval(() => this.checkSilence(), this.watchdog.checkMs);
+    this.watchdogTimer = setInterval(() => this.tick(), this.watchdog.checkMs);
     void this.openPort();
   }
 
@@ -345,14 +395,21 @@ export class SerialHighlightListener
     let msg: Record<string, unknown>;
     try {
       const parsed: unknown = JSON.parse(line);
-      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return;
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        this.counts.other++;
+        return;
+      }
       msg = parsed as Record<string, unknown>;
     } catch {
+      this.counts.other++;
       return;
     }
 
     const type = msg.type;
-    if (typeof type !== "string") return;
+    if (typeof type !== "string") {
+      this.counts.other++;
+      return;
+    }
 
     // PRESENCE: any line that parsed as JSON and carries a string `type` proves
     // the USB link is alive. Deliberately NOT gated on courtId — the ESP32's own
@@ -386,36 +443,27 @@ export class SerialHighlightListener
 
     // Switch on `type` and IGNORE unknown types — the protocol reserves the
     // right to add more. Four exist today: score, button, heartbeat, log.
+    if (type === "heartbeat") {
+      this.noteHeartbeat(msg, now);
+      return;
+    }
+    if (type === "log") {
+      // Names lines get their own log and feed the names confirmation; every
+      // other log packet goes through the capped board log, so none is printed twice.
+      if (this.handleNamesReport(msg, source)) this.counts.log++;
+      else this.handleBoardLog(msg, now);
+      return;
+    }
     if (type === "score") {
+      this.counts.score++;
       this.handleScore(msg);
       return;
     }
-    // Board-side names diagnostics ("names written to arduino: A | B", the
-    // Arduino's namesOk/namesBad counters, court-isolation rejections). The
-    // names path has no ack, so these log lines are the only confirmation the
-    // downlink landed — surface them; every other log packet stays ignored.
-    if (type === "log") {
-      const message = typeof msg.message === "string" ? msg.message : "";
-      if (/names/i.test(message)) {
-        const courtId = typeof msg.courtId === "string" ? msg.courtId : undefined;
-        this.logger.info("Scoreboard names report from court hardware", {
-          courtId,
-          source: source || undefined,
-          message,
-        });
-        // The ESP8266's own confirmation, verbatim from esp8266.ino:
-        //   "names written to arduino: " + sideA + " | " + sideB
-        // Names never contain "|" (the forwarder strips it), so the split is
-        // unambiguous. Its reconciliation rewrite uses a different message
-        // and is deliberately not treated as a confirmation.
-        const m = /^names written to arduino: (.*) \| (.*)$/.exec(message);
-        if (m && courtId && source === "ESP8266") {
-          this.emit("namesConfirmed", courtId, m[1], m[2]);
-        }
-      }
+    if (type !== "button") {
+      this.counts.other++;
       return;
     }
-    if (type !== "button") return;
+    this.counts.button++;
 
     const courtId = typeof msg.courtId === "string" ? msg.courtId : undefined;
     const seq = typeof msg.seq === "number" ? msg.seq : undefined;
@@ -470,6 +518,19 @@ export class SerialHighlightListener
     const scoreB = msg.scoreB;
     if (scoreA === undefined || scoreB === undefined) return;
 
+    // Log each new score once per court; the board resends the same one every
+    // few seconds (counted in the summary only).
+    const mode = typeof msg.mode === "string" ? msg.mode : undefined;
+    const gamesA = typeof msg.gamesA === "number" ? msg.gamesA : undefined;
+    const gamesB = typeof msg.gamesB === "number" ? msg.gamesB : undefined;
+    const text = JSON.stringify([mode, String(scoreA), String(scoreB), gamesA, gamesB]);
+    if (this.lastScoreTextByCourt.get(courtId) !== text) {
+      this.lastScoreTextByCourt.set(courtId, text);
+      this.logger.info("ESP32 score received", {
+        courtId, mode, scoreA: String(scoreA), scoreB: String(scoreB), gamesA, gamesB,
+      });
+    }
+
     this.emit("score", {
       courtId,
       mode: typeof msg.mode === "string" ? msg.mode : undefined,
@@ -480,6 +541,149 @@ export class SerialHighlightListener
       gamesA: typeof msg.gamesA === "number" ? msg.gamesA : undefined,
       gamesB: typeof msg.gamesB === "number" ? msg.gamesB : undefined,
     } as CourtScoreSignal);
+  }
+
+  private emptyCounts() {
+    return { heartbeats: new Map<string, number>(), score: 0, button: 0, log: 0, logsHeldBack: new Map<string, number>(), other: 0 };
+  }
+
+  /** Has this board gone quiet often enough lately to stop logging its comings and goings? */
+  private isFlapping(b: { quietAt: number[] }, now: number): boolean {
+    while (b.quietAt.length && now - b.quietAt[0] > FLAP_WINDOW_MS) b.quietAt.shift();
+    return b.quietAt.length >= FLAPS_BEFORE_MUTE;
+  }
+
+  /** "ARDUINO 1ffe7135-…" or "ESP32" (the leader has no court). */
+  private boardKey(source: string, courtId?: string): string {
+    return courtId ? `${source} ${courtId}` : source;
+  }
+
+  // A heartbeat: count it, and log a board that is new or back after being quiet.
+  private noteHeartbeat(msg: Record<string, unknown>, now: number): void {
+    const source = typeof msg.source === "string" ? msg.source : "unknown";
+    const courtId = typeof msg.courtId === "string" ? msg.courtId : undefined;
+    const key = this.boardKey(source, courtId);
+    this.counts.heartbeats.set(key, (this.counts.heartbeats.get(key) ?? 0) + 1);
+    const prev = this.boards.get(key);
+    if (!prev || (prev.quiet && !this.isFlapping(prev, now))) {
+      this.logger.info("ESP32 board seen", {
+        source,
+        courtId,
+        nodeId: typeof msg.nodeId === "number" ? msg.nodeId : undefined,
+        ...(prev ? { quietForS: Math.round((now - prev.lastMs) / 1000) } : {}),
+      });
+    }
+    this.boards.set(key, { source, courtId, lastMs: now, quiet: false, quietAt: prev?.quietAt ?? [] });
+  }
+
+  // Board-side names diagnostics ("names written to arduino: A | B", the
+  // Arduino's namesOk/namesBad counters, court-isolation rejections). The names
+  // downlink has no ack of its own, so these lines are the only trace a send
+  // landed: logged as their own line, not capped (as #55 had it). Returns false
+  // for any other log packet.
+  private handleNamesReport(msg: Record<string, unknown>, source: string): boolean {
+    const message = typeof msg.message === "string" ? msg.message : "";
+    if (!/names/i.test(message)) return false;
+    const courtId = typeof msg.courtId === "string" ? msg.courtId : undefined;
+    // A board's warning stays a warning: "names command for unknown courtId"
+    // (the leader could not route a send yet) is the failure the names resend
+    // exists for, and must stand out in the logs.
+    const level = msg.level === "warn" || msg.level === "error" ? "warn" : "info";
+    this.logger[level]("Scoreboard names report from court hardware", {
+      courtId,
+      source: source || undefined,
+      level: msg.level,
+      message,
+    });
+    // The ESP8266's own confirmation, verbatim from esp8266.ino:
+    //   "names written to arduino: " + sideA + " | " + sideB
+    // Names never contain "|" (the forwarder strips it), so the split is
+    // unambiguous. Its reconciliation rewrite uses a different message
+    // and is deliberately not treated as a confirmation.
+    const m = /^names written to arduino: (.*) \| (.*)$/.exec(message);
+    if (m && courtId && source === "ESP8266") {
+      this.emit("namesConfirmed", courtId, m[1], m[2]);
+    }
+    return true;
+  }
+
+  // A `log` packet from a board: printed, except an identical repeat within a minute.
+  private handleBoardLog(msg: Record<string, unknown>, now: number): void {
+    this.counts.log++;
+    const source = typeof msg.source === "string" ? msg.source : "unknown";
+    const courtId = typeof msg.courtId === "string" ? msg.courtId : undefined;
+    const text = typeof msg.message === "string" ? msg.message : JSON.stringify(msg);
+    const board = this.boardKey(source, courtId);
+    const key = `${board}|${text}`;
+    const last = this.lastLogAtByText.get(key);
+    if (last !== undefined && now - last < LOG_REPEAT_MS) return;
+    const printed = this.logsThisPeriod.get(board) ?? 0;
+    let hour = this.logsThisHour.get(board);
+    if (!hour || now - hour.since >= HOUR_MS) hour = { since: now, n: 0 };
+    if (printed >= LOGS_PER_BOARD_PER_PERIOD || hour.n >= LOGS_PER_BOARD_PER_HOUR) {
+      this.counts.logsHeldBack.set(board, (this.counts.logsHeldBack.get(board) ?? 0) + 1);
+      return;
+    }
+    this.logsThisPeriod.set(board, printed + 1);
+    this.logsThisHour.set(board, { since: hour.since, n: hour.n + 1 });
+    this.lastLogAtByText.set(key, now);
+    // keep the repeat filter small: drop entries older than the window
+    if (this.lastLogAtByText.size > 200) {
+      for (const [k, t] of this.lastLogAtByText) if (now - t >= LOG_REPEAT_MS) this.lastLogAtByText.delete(k);
+    }
+    const level = msg.level === "warn" || msg.level === "error" ? "warn" : "info";
+    this.logger[level]("ESP32 board log", { source, courtId, level: msg.level, message: text });
+  }
+
+  // Every watchdog tick: the silent-port check, quiet boards, and the summary.
+  // Never throws: a logging problem must not touch the serial port or the stream.
+  private tick(): void {
+    this.checkSilence();
+    try {
+      this.checkBoards(Date.now());
+    } catch {
+      /* logging only */
+    }
+  }
+
+  private checkBoards(now: number): void {
+    const quietMs = this.watchdog.quietMs ?? BOARD_QUIET_MS;
+    // Only while the port has been open long enough to hear every board: when the
+    // USB link itself is down, the boards are not to blame (the port logs say why).
+    const portUp = this.portOpenedAtMs > 0 && now - this.portOpenedAtMs >= quietMs;
+    if (portUp) {
+      for (const b of this.boards.values()) {
+        if (b.quiet || now - b.lastMs < quietMs) continue;
+        b.quiet = true;
+        const muted = this.isFlapping(b, now);
+        b.quietAt.push(now);
+        if (muted) continue;
+        this.logger.warn("ESP32 board went quiet", {
+          source: b.source,
+          courtId: b.courtId,
+          lastHeardS: Math.round((now - b.lastMs) / 1000),
+          ...(this.isFlapping(b, now) ? { note: "keeps coming and going: further changes only in the summary" } : {}),
+        });
+      }
+    }
+    const everyMs = this.watchdog.summaryMs ?? SUMMARY_EVERY_MS;
+    if (now - this.lastSummaryAtMs < everyMs) return;
+    const c = this.counts;
+    this.counts = this.emptyCounts();
+    this.logsThisPeriod.clear();
+    this.lastSummaryAtMs = now;
+    // nothing to report while the port is not open (the reconnect logs say why)
+    if (!this.portOpenedAtMs) return;
+    this.logger.info(`ESP32 serial summary (last ${Math.round(everyMs / 1000)} s)`, {
+      heartbeats: Object.fromEntries(c.heartbeats),
+      scores: c.score,
+      buttons: c.button,
+      logs: c.log,
+      ...(c.logsHeldBack.size ? { logsHeldBack: Object.fromEntries(c.logsHeldBack) } : {}),
+      otherLines: c.other,
+      quietBoards: [...this.boards.entries()].filter(([, b]) => b.quiet).map(([k]) => k),
+      flappingBoards: [...this.boards.entries()].filter(([, b]) => this.isFlapping(b, now)).map(([k]) => k),
+    });
   }
 
   private async resolvePortPath(): Promise<string> {

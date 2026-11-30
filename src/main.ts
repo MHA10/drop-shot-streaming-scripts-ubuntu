@@ -61,6 +61,13 @@ class Application {
    * on every packet from that court, forever. First rejection is logged, then
    * that court is dropped silently.
    *
+   * ── LOGGING (Hassan 2026-11-30) ──
+   * Every forward that reaches the backend is logged with its answer and time
+   * ("Score forwarded"), so a score that the board sent but the stream never
+   * showed can be followed: board -> "ESP32 score received" (serial reader) ->
+   * "Score forwarded" -> Supabase -> the overlay. Only changes are forwarded, so
+   * this is one line per point, not one per resend.
+   *
    * ── DO NOT ──
    * - Do NOT throw from here. A scoring failure must never disturb the live
    *   stream; every path swallows and logs.
@@ -92,6 +99,7 @@ class Application {
               ? "standard"
               : undefined;
 
+        const sentAt = Date.now();
         const res = await this.httpClient.postScoreboard(groundId, score.courtId, {
           mode,
           // A -> red (left/top), B -> blue (right/bottom), matching the overlay.
@@ -103,6 +111,16 @@ class Application {
 
         if (res.ok) {
           this.lastScoreByCourt.set(score.courtId, fingerprint);
+          this.logger.info("Score forwarded", {
+            courtId: score.courtId,
+            mode,
+            redScore: score.scoreA,
+            blueScore: score.scoreB,
+            redGames: score.gamesA,
+            blueGames: score.gamesB,
+            status: res.status,
+            ms: Date.now() - sentAt,
+          });
           return;
         }
 
@@ -119,6 +137,7 @@ class Application {
         this.logger.warn("Score forward failed", {
           courtId: score.courtId,
           status: res.status,
+          ms: Date.now() - sentAt,
         });
       } catch (error) {
         this.logger.warn("Score forward errored", {

@@ -336,7 +336,7 @@ test("serial: the ESP8266's 'names written' report becomes a confirmation", () =
   ]);
 });
 
-test("serial: names log packets from the boards are surfaced; other logs stay quiet", () => {
+test("serial: names log packets from the boards are surfaced; other logs go to the board log", () => {
   const log = fakeLogger();
   const l = new SerialHighlightListener("auto", 115200, log);
   l.handleLine(JSON.stringify({
@@ -350,4 +350,8 @@ test("serial: names log packets from the boards are surfaced; other logs stay qu
   const names = log.lines.filter((x) => x.msg === "Scoreboard names report from court hardware");
   assert.equal(names.length, 1);
   assert.equal(names[0].meta.message, "names written to arduino: ALI | SAM");
+  // Rebase of #54: every other log packet is printed once, as "ESP32 board log".
+  const other = log.lines.filter((x) => x.msg === "ESP32 board log");
+  assert.equal(other.length, 1);
+  assert.equal(other[0].meta.message, "mesh topology changed, peers=4");
 });
