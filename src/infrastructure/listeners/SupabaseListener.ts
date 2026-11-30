@@ -31,9 +31,11 @@ export class SupabaseListener {
     | ((courtId: string, red: string | null, blue: string | null) => void)
     | null = null;
   private courtEndedListener: ((courtId: string) => void) | null = null;
-  // When the last LIVE update for each court arrived: a current-score read that
-  // started before it is older than what is on screen and is dropped.
-  private lastLiveEventAtByCourt: Map<string, number> = new Map();
+  // How many LIVE updates each court has had: a current-score read during which
+  // this changed is older than what is on screen and is dropped. A counter, not
+  // a clock time: the wall clock can step back (an NTP correction) and let an
+  // older read through (CodeRabbit review 2026-11-30).
+  private liveRevisionByCourt: Map<string, number> = new Map();
   // Courts that had a live score since they were (re)subscribed: only those get
   // the catch-up read (see loadCurrentScore).
   private liveThisSession: Set<string> = new Set();
@@ -160,7 +162,7 @@ export class SupabaseListener {
    */
   private async loadCurrentScore(courtId: string, channelName: string): Promise<void> {
     if (!this.liveThisSession.has(courtId)) return;
-    const askedAt = Date.now();
+    const revisionAtAsk = this.liveRevisionByCourt.get(courtId) ?? 0;
     const seq = (this.readSeqByCourt.get(courtId) ?? 0) + 1;
     this.readSeqByCourt.set(courtId, seq);
     try {
@@ -176,7 +178,7 @@ export class SupabaseListener {
       }
       const row = Array.isArray(data) ? data[0] : null;
       if (!row) return;
-      if ((this.lastLiveEventAtByCourt.get(courtId) ?? 0) >= askedAt) return;
+      if ((this.liveRevisionByCourt.get(courtId) ?? 0) !== revisionAtAsk) return;
       if (this.readSeqByCourt.get(courtId) !== seq) return; // a newer read was started
       if (!this.supabaseService.isChannelActive(channelName)) return;
       if (!this.liveThisSession.has(courtId)) return; // unsubscribed (and maybe resubscribed) meanwhile
@@ -235,7 +237,7 @@ export class SupabaseListener {
     const record = payload?.new;
     const courtOf = record?.court_id;
     if (live && typeof courtOf === "string") {
-      this.lastLiveEventAtByCourt.set(courtOf, Date.now());
+      this.liveRevisionByCourt.set(courtOf, (this.liveRevisionByCourt.get(courtOf) ?? 0) + 1);
       this.liveThisSession.add(courtOf);
     }
     if (record && typeof courtOf === "string") {

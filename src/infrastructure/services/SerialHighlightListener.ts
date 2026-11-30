@@ -565,7 +565,12 @@ export class SerialHighlightListener
     const key = this.boardKey(source, courtId);
     this.counts.heartbeats.set(key, (this.counts.heartbeats.get(key) ?? 0) + 1);
     const prev = this.boards.get(key);
-    if (!prev || (prev.quiet && !this.isFlapping(prev, now))) {
+    // Back after a gap: marked quiet by a tick, OR silent for the quiet interval
+    // without a tick noticing (it came back between two ticks, or the USB port
+    // was down, when nothing is marked quiet). Normal 5 s heartbeats never are.
+    const quietMs = this.watchdog.quietMs ?? BOARD_QUIET_MS;
+    const back = !!prev && (prev.quiet || now - prev.lastMs >= quietMs);
+    if (!prev || (back && !this.isFlapping(prev, now))) {
       this.logger.info("ESP32 board seen", {
         source,
         courtId,
@@ -614,7 +619,9 @@ export class SerialHighlightListener
     const courtId = typeof msg.courtId === "string" ? msg.courtId : undefined;
     const text = typeof msg.message === "string" ? msg.message : JSON.stringify(msg);
     const board = this.boardKey(source, courtId);
-    const key = `${board}|${text}`;
+    const level = msg.level === "warn" || msg.level === "error" ? "warn" : "info";
+    // an info line and a warning with the same text are not repeats of each other
+    const key = `${board}|${level}|${text}`;
     const last = this.lastLogAtByText.get(key);
     if (last !== undefined && now - last < LOG_REPEAT_MS) return;
     const printed = this.logsThisPeriod.get(board) ?? 0;
@@ -631,7 +638,6 @@ export class SerialHighlightListener
     if (this.lastLogAtByText.size > 200) {
       for (const [k, t] of this.lastLogAtByText) if (now - t >= LOG_REPEAT_MS) this.lastLogAtByText.delete(k);
     }
-    const level = msg.level === "warn" || msg.level === "error" ? "warn" : "info";
     this.logger[level]("ESP32 board log", { source, courtId, level: msg.level, message: text });
   }
 

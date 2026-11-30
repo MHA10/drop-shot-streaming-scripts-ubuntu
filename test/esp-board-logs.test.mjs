@@ -164,6 +164,35 @@ test("names lines keep their own log (every one, not capped, warnings as warning
   }
 });
 
+test("a board back after a gap is logged even when no tick marked it quiet (between ticks, or USB port down)", () => {
+  const log = recordingLogger();
+  const timings = { silenceMs: 60_000, maxSilenceMs: 60_000, checkMs: 20, quietMs: 200, summaryMs: 400 };
+  const l = new SerialHighlightListener("auto", 115200, log, false, "", timings);
+  const hb = { type: "heartbeat", source: "ESP8266", courtId: C1 };
+  l.noteHeartbeat(hb, 1_000);
+  l.noteHeartbeat(hb, 1_150); // normal beat: counted only
+  l.noteHeartbeat(hb, 1_400); // 250 ms gap >= quietMs, never marked quiet
+  const seen = named(log, "ESP32 board seen");
+  assert.equal(seen.length, 2, JSON.stringify(seen));
+  assert.equal(seen[1].meta.quietForS, 0);
+});
+
+test("an info line and a warning with the same text are both printed (not repeats)", async () => {
+  const fake = fakeSerial();
+  const log = recordingLogger();
+  const l = newListener(fake, log);
+  try {
+    await sleep(30);
+    fake.send({ type: "log", source: "ESP8266", courtId: C1, level: "info", message: "mesh send failed" });
+    fake.send({ type: "log", source: "ESP8266", courtId: C1, level: "warn", message: "mesh send failed" });
+    fake.send({ type: "log", source: "ESP8266", courtId: C1, level: "warn", message: "mesh send failed" });
+    const logs = named(log, "ESP32 board log");
+    assert.deepEqual(logs.map((x) => x.level), ["info", "warn"]);
+  } finally {
+    l.stop();
+  }
+});
+
 test("a summary of what each board sent is logged once a minute while the port is open", async () => {
   const fake = fakeSerial();
   const log = recordingLogger();

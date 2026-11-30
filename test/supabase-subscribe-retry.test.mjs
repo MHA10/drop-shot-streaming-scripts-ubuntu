@@ -219,6 +219,28 @@ test("a rejoin by realtime-js itself cancels the waiting retry, and the next dro
   }
 });
 
+test("after an outage healed by realtime-js's own rejoin, the next drop starts again at 1 s", () => {
+  mock.timers.enable({ apis: ["setTimeout"] });
+  const con = quietConsole();
+  try {
+    const { svc, client } = newService();
+    sub(svc);
+    const ch = client.channels[0];
+    ch.fire("SUBSCRIBED");
+    client.realtime.connected = false;
+    ch.fire("CHANNEL_ERROR");
+    for (let i = 0; i < 8; i++) mock.timers.tick(30_000); // a few minutes offline
+    client.realtime.connected = true;
+    ch.fire("SUBSCRIBED"); // realtime-js rejoined the same channel by itself
+    ch.fire("CLOSED"); // later, the server closes it: only our retry brings it back
+    mock.timers.tick(1_000);
+    assert.equal(client.channels.length, 2, "retried after 1 s, not 30 s");
+  } finally {
+    con.restore();
+    mock.timers.reset();
+  }
+});
+
 test("while the socket is offline, retries wait instead of piling up new channels", () => {
   mock.timers.enable({ apis: ["setTimeout"] });
   const con = quietConsole();
@@ -227,12 +249,16 @@ test("while the socket is offline, retries wait instead of piling up new channel
     sub(svc);
     client.realtime.connected = false;
     client.channels[0].fire("CHANNEL_ERROR");
-    mock.timers.tick(10 * 60_000);
+    // ten minutes offline, one 30 s step at a time (one tick runs only the
+    // timers already due, not the ones they schedule)
+    for (let i = 0; i < 20; i++) mock.timers.tick(30_000);
     assert.equal(client.channels.length, 1, "no new channel while offline");
     assert.equal(svc.retryTimers.size, 1, "but a retry is still waiting");
     // realtime-js shuts the socket down on purpose when its last channel goes, and
     // never reconnects by itself: each offline try asks it to (review 2026-11-30)
     assert.ok(client.realtime.connects >= 1, "asked the socket to reconnect");
+    // ten minutes offline is a network outage, not "10 failed tries" (CodeRabbit 2026-11-30)
+    assert.ok(!con.errors.some((e) => /still not subscribed/.test(e)), con.errors.join("\n"));
     client.realtime.connected = true;
     mock.timers.tick(30_000);
     assert.equal(client.channels.length, 2, "subscribed again once online");

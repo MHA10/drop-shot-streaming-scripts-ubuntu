@@ -158,6 +158,10 @@ export class SupabaseService {
     // Tries since the last successful subscribe. A success resets it, so a later
     // drop starts again at 1 s instead of waiting 30 s (review 2026-11-30).
     let attempt = retryCount;
+    // Waits while the socket is offline: they lengthen the delay like a try, but
+    // are not tries, so a network outage never reads as "still not subscribed
+    // after 10 tries" (CodeRabbit review 2026-11-30: ~2.5 min offline did).
+    let offlineWaits = 0;
 
     // Check if channel already exists
     const oldChannel = this.channels.get(channelName);
@@ -188,17 +192,17 @@ export class SupabaseService {
       );
     }
 
-    const scheduleRetry = (why: string) => {
+    const scheduleRetry = (why: string, afterTry = true) => {
       // one waiting retry per channel, and none for a channel no longer wanted
       if (!this.wanted.has(channelName) || this.retryTimers.has(channelName)) return;
-      if (attempt + 1 === LOUD_AFTER) {
+      if (afterTry && attempt + 1 === LOUD_AFTER) {
         console.error(
           `❌ Channel ${channelName} still not subscribed after ${LOUD_AFTER} tries: no live score on this stream until it is. Retrying every 30 s.`
         );
       }
 
       const delay = Math.min(
-        BASE_RETRY_DELAY * Math.pow(2, Math.min(attempt, 15)),
+        BASE_RETRY_DELAY * Math.pow(2, Math.min(attempt + offlineWaits, 15)),
         30000 // Max 30 seconds delay
       );
 
@@ -218,8 +222,8 @@ export class SupabaseService {
           // next try builds a new one.
           if (!this.socketConnected()) {
             this.reconnectSocket();
-            attempt++;
-            scheduleRetry("still offline");
+            offlineWaits++;
+            scheduleRetry("still offline", false);
             return;
           }
           this.subscribeToTable(
@@ -273,6 +277,7 @@ export class SupabaseService {
         this.clearRetry(channelName);
         const tries = attempt;
         attempt = 0;
+        offlineWaits = 0; // or a later drop would start at the outage's long delay
         console.log(`✅ Successfully subscribed to channel: ${channelName}${tries ? ` (after ${tries} retries)` : ""}`);
         try {
           onSubscribed?.();

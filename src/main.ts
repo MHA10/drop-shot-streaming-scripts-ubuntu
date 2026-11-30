@@ -77,6 +77,8 @@ class Application {
     this.logger.info("ESP32 score forwarding enabled", { groundId });
 
     this.highlightSignalSource.onScore(async (score) => {
+      // outside the try: a rejected request logs its time too
+      const sentAt = Date.now();
       try {
         if (this.rejectedScoreCourts.has(score.courtId)) return;
 
@@ -99,7 +101,6 @@ class Application {
               ? "standard"
               : undefined;
 
-        const sentAt = Date.now();
         const res = await this.httpClient.postScoreboard(groundId, score.courtId, {
           mode,
           // A -> red (left/top), B -> blue (right/bottom), matching the overlay.
@@ -143,6 +144,7 @@ class Application {
         this.logger.warn("Score forward errored", {
           courtId: score.courtId,
           error: error instanceof Error ? error.message : String(error),
+          ms: Date.now() - sentAt,
         });
       }
     });

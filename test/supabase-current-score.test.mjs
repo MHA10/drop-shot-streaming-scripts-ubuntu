@@ -113,6 +113,26 @@ test("a live update that arrives during the read wins over the (older) read", as
   } finally { restore(); }
 });
 
+test("a live update during the read wins even if the clock steps back meanwhile (NTP correction)", async () => {
+  const restore = quiet();
+  const realNow = Date.now;
+  try {
+    const svc = fakeService([{ row: row("c1", 30, 0), delayMs: 50 }]);
+    const l = newListener(svc);
+    l.subscribeToCourt("c1");
+    svc.subs[0].cb(live("c1", 15, 0));
+    const reading = svc.subs[0].onSubscribed();
+    await sleep(10);
+    const stepBack = realNow() - 60_000;
+    Date.now = () => stepBack; // the clock is corrected backwards during the read
+    svc.subs[0].cb(live("c1", 40, 0)); // newer, live
+    await reading;
+    Date.now = realNow;
+    await settle(l, "c1");
+    assert.equal(l.lastRenderedTextByCourt.get("c1"), "ALFA|BETA 40-0 1-0");
+  } finally { Date.now = realNow; restore(); }
+});
+
 test("of two overlapping reads, only the newer one may draw", async () => {
   const restore = quiet();
   try {
