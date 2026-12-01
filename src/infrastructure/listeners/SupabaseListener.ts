@@ -41,6 +41,12 @@ export class SupabaseListener {
   private liveThisSession: Set<string> = new Set();
   // Only the newest current-score read per court may draw.
   private readSeqByCourt: Map<string, number> = new Map();
+  // Bumped each time a court is subscribed (a stream starts). Async work that
+  // began under an earlier session — a stop's cleanup, a names read — checks it
+  // after its await and stands down if a newer session has started meanwhile.
+  // Stream start and stop events run in parallel, so a stop and the next start
+  // of the same court can overlap (Hamza's probe, 2026-12-01).
+  private sessionByCourt: Map<string, number> = new Map();
 
   constructor(channelName: string, tableName: string) {
     this.supabaseService = SupabaseService.getInstance();
@@ -82,11 +88,21 @@ export class SupabaseListener {
 
   /**
    * Realtime only delivers UPDATEs, so names already on the row when a stream
-   * starts would otherwise wait for the first score change. Read them once.
+   * starts would otherwise wait for the first score change. Read them at
+   * subscribe, and again after every successful (re)subscribe, so names changed
+   * while the link was down arrive without waiting for a point.
    * Fail-soft: any error just means the first UPDATE delivers them instead.
+   *
+   * A read that finishes late is dropped (never sent) when, meanwhile:
+   * - the court was unsubscribed: it would put the previous players back on
+   *   the board after the stop's clear;
+   * - a newer session started: that session's own read decides;
+   * - a live UPDATE arrived: it carries newer names than this read.
    */
-  private async fetchInitialTeamNames(courtId: string): Promise<void> {
+  private async fetchInitialTeamNames(courtId: string, channelName: string): Promise<void> {
     if (!this.teamNamesListener) return;
+    const sessionAtAsk = this.sessionByCourt.get(courtId) ?? 0;
+    const revisionAtAsk = this.liveRevisionByCourt.get(courtId) ?? 0;
     try {
       const client = this.supabaseService.getClient?.();
       if (!client) return;
@@ -96,6 +112,9 @@ export class SupabaseListener {
         .eq("court_id", courtId)
         .maybeSingle();
       if (error || !data) return;
+      if ((this.sessionByCourt.get(courtId) ?? 0) !== sessionAtAsk) return;
+      if (!this.supabaseService.isChannelActive(channelName)) return;
+      if ((this.liveRevisionByCourt.get(courtId) ?? 0) !== revisionAtAsk) return;
       const row = data as Record<string, unknown>;
       this.emitTeamNames(courtId, row["red_team"], row["blue_team"]);
     } catch (err) {
@@ -129,6 +148,7 @@ export class SupabaseListener {
     // transparent overlay, even if the score happens to match the old one.
     this.lastRenderedTextByCourt.delete(courtId);
     this.liveThisSession.delete(courtId);
+    this.sessionByCourt.set(courtId, (this.sessionByCourt.get(courtId) ?? 0) + 1);
 
     console.log(`🎯 Subscribing to Supabase updates for court: ${courtId}`);
 
@@ -141,10 +161,15 @@ export class SupabaseListener {
       filter,
       0,
       // returns the read's promise (it never rejects); the service ignores it
-      () => this.loadCurrentScore(courtId, channelName)
+      () => {
+        void this.fetchInitialTeamNames(courtId, channelName);
+        return this.loadCurrentScore(courtId, channelName);
+      }
     );
 
-    void this.fetchInitialTeamNames(courtId);
+    // Also now, not only once subscribed: the names should not wait on a slow
+    // or failing subscribe. Repeats of the same names are deduped downstream.
+    void this.fetchInitialTeamNames(courtId, channelName);
   }
 
   /**
@@ -202,7 +227,19 @@ export class SupabaseListener {
     }
 
     console.log(`🛑 Unsubscribing from Supabase updates for court: ${courtId}`);
+    const sessionAtStop = this.sessionByCourt.get(courtId) ?? 0;
     await this.supabaseService.unsubscribe(channelName);
+
+    // A new stream on this court started while we were unsubscribing (stop and
+    // start events run in parallel). Everything below belongs to the OLD
+    // session: clearing the names now would blank the new stream's board until
+    // its first point, and the render cache / live flag are the new session's.
+    // Do NOT instead move courtEnded before the await: a late UPDATE from the
+    // closing channel would then resend the old names after the clear.
+    if ((this.sessionByCourt.get(courtId) ?? 0) !== sessionAtStop) {
+      console.log(`↪️  Court ${courtId} was resubscribed during unsubscribe; leaving the new session alone`);
+      return;
+    }
 
     // Drop this court's cached render text so the first update after a later
     // resubscribe always redraws the (freshly reset) overlay.
