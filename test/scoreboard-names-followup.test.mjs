@@ -296,3 +296,52 @@ test("listener: only the newest names read sends (a slow earlier read is dropped
   await tick();
   assert.deepEqual(board, ["NEW | PAIR"]); // not ["NEW | PAIR", "OLD | PAIR"]
 }));
+
+// ── Start before stop (Hamza's review of #56, 2026-12-01) ──────────────────
+// The old stream is marked stopped before its ffmpeg exits, so the next start
+// on the court can finish first. It finds the old channel still listed.
+
+test("start before stop: the new stream keeps its live score and names; the old stop stands down", () => quietly(async () => {
+  const svc = fakeService();
+  svc.autoReads = true;
+  const { l, board } = wired(svc);
+  svc.row = names("PREV", "PAIR");
+  l.subscribeToCourt(COURT);
+  await tick();
+
+  const sessionAtStop = l.courtSession(COURT); // handleStopEvent reads it first
+  svc.row = names("NEXT", "PAIR");
+  l.subscribeToCourt(COURT); // the new start completes while the old ffmpeg exits
+  await tick();
+  await l.unsubscribeFromCourt(COURT, sessionAtStop); // the old stop resumes
+
+  assert.equal(svc.isChannelActive(`score-${COURT}`), true);
+  assert.equal(svc.unsubs.length, 0);
+  assert.deepEqual(board, ["PREV | PAIR", "NEXT | PAIR"]);
+}));
+
+test("start before stop: a stop with no newer start still unsubscribes and clears", () => quietly(async () => {
+  const svc = fakeService();
+  svc.autoReads = true;
+  const { l, board } = wired(svc);
+  svc.row = names("ALI", "SAM");
+  l.subscribeToCourt(COURT);
+  await tick();
+  const stopping = l.unsubscribeFromCourt(COURT, l.courtSession(COURT));
+  svc.unsubs[0].resolve();
+  await stopping;
+  assert.equal(svc.isChannelActive(`score-${COURT}`), false);
+  assert.deepEqual(board, ["ALI | SAM", "- | -"]);
+}));
+
+test("start before stop: the kept channel's overlay redraws from scratch for the new stream", () => quietly(async () => {
+  const svc = fakeService();
+  svc.autoReads = true;
+  const { l } = wired(svc);
+  l.subscribeToCourt(COURT);
+  l.lastRenderedTextByCourt.set(COURT, "old score");
+  l.liveThisSession.add(COURT);
+  l.subscribeToCourt(COURT);
+  assert.equal(l.lastRenderedTextByCourt.has(COURT), false);
+  assert.equal(l.liveThisSession.has(COURT), false);
+}));
