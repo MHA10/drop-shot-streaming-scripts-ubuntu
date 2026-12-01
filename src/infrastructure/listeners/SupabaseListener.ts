@@ -147,17 +147,24 @@ export class SupabaseListener {
     // timestamp). subscribeToTable's own "remove old, add new" path cannot prevent
     // this on its own: it removes the old channel WITHOUT awaiting, leaving a brief
     // window where both are live. Skipping here closes that window at the source.
+    //
+    // The live channel is kept, but this is still a NEW session (a new stream,
+    // or a restart whose old stop has not unsubscribed yet: the old stream is
+    // marked stopped before its ffmpeg exits, so the next start can finish
+    // first). So bump the session (the old stop, holding the old number,
+    // then stands down instead of unsubscribing this stream), reset the
+    // per-session render state, and read the names.
     if (this.supabaseService.isChannelActive(channelName)) {
-      console.log(`↩️  Already subscribed to court ${courtId}; skipping duplicate subscription`);
+      console.log(`↩️  Already subscribed to court ${courtId}; keeping the channel for the new session`);
+      this.beginSession(courtId);
+      void this.fetchInitialTeamNames(courtId, channelName);
       return;
     }
 
     // Drop any cached render text from a previous session on this court so the
     // first update after (re)subscribing always redraws the (freshly reset)
     // transparent overlay, even if the score happens to match the old one.
-    this.lastRenderedTextByCourt.delete(courtId);
-    this.liveThisSession.delete(courtId);
-    this.sessionByCourt.set(courtId, (this.sessionByCourt.get(courtId) ?? 0) + 1);
+    this.beginSession(courtId);
 
     console.log(`🎯 Subscribing to Supabase updates for court: ${courtId}`);
 
@@ -179,6 +186,22 @@ export class SupabaseListener {
     // Also now, not only once subscribed: the names should not wait on a slow
     // or failing subscribe. Repeats of the same names are deduped downstream.
     void this.fetchInitialTeamNames(courtId, channelName);
+  }
+
+  /** A stream on this court starts: a new session, fresh per-session state. */
+  private beginSession(courtId: string): void {
+    this.lastRenderedTextByCourt.delete(courtId);
+    this.liveThisSession.delete(courtId);
+    this.sessionByCourt.set(courtId, (this.sessionByCourt.get(courtId) ?? 0) + 1);
+  }
+
+  /**
+   * The court's current session number. A stop reads it BEFORE it stops the
+   * stream and hands it to unsubscribeFromCourt, so a start that completes
+   * in between is not torn down by the old stop.
+   */
+  public courtSession(courtId: string): number {
+    return this.sessionByCourt.get(courtId) ?? 0;
   }
 
   /**
@@ -226,7 +249,7 @@ export class SupabaseListener {
   /**
    * Unsubscribe from score updates for a specific court
    */
-  public async unsubscribeFromCourt(courtId: string): Promise<void> {
+  public async unsubscribeFromCourt(courtId: string, sessionAtStop?: number): Promise<void> {
     if (!this.enabled) return;
 
     const channelName = `${this.channelName}-${courtId}`;
@@ -235,8 +258,15 @@ export class SupabaseListener {
       return;
     }
 
+    // The stop began under an older session: a new stream on this court has
+    // started since (and is using this channel). Leave it running.
+    if (sessionAtStop !== undefined && this.courtSession(courtId) !== sessionAtStop) {
+      console.log(`↪️  Court ${courtId} has a newer stream than this stop; keeping its subscription`);
+      return;
+    }
+
     console.log(`🛑 Unsubscribing from Supabase updates for court: ${courtId}`);
-    const sessionAtStop = this.sessionByCourt.get(courtId) ?? 0;
+    sessionAtStop = this.courtSession(courtId);
     await this.supabaseService.unsubscribe(channelName);
 
     // A new stream on this court started while we were unsubscribing (stop and

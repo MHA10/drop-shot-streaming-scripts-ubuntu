@@ -274,6 +274,10 @@ export class StreamManagerService {
     );
 
     if (targetStream) {
+      // Read BEFORE stopping: the stream is marked stopped before its ffmpeg
+      // exits, so the next start on this court can complete while we wait. That
+      // start bumps the session, and the unsubscribe below then stands down.
+      const sessionAtStop = this.supabaseListener?.courtSession(event.courtId);
       await this.stopStreamUseCase.execute({
         streamId: targetStream.id.value,
       });
@@ -283,7 +287,7 @@ export class StreamManagerService {
         this.logger.info("Unsubscribing from realtime updates for court", {
           courtId: event.courtId,
         });
-        await this.supabaseListener.unsubscribeFromCourt(event.courtId);
+        await this.supabaseListener.unsubscribeFromCourt(event.courtId, sessionAtStop);
       }
     } else {
       this.logger.warn("Stream not found for stop event", {
