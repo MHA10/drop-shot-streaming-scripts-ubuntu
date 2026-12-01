@@ -71,7 +71,11 @@ interface CourtNamesState {
   sideB: string;
   /** The board reported writing exactly these names. */
   confirmed: boolean;
-  /** Set by end(): a clear for a stream that is over; forgotten once confirmed. */
+  /**
+   * Set by end(): a clear for a stream that is over. Kept after it is
+   * confirmed, so an idle board that later reports other names (e.g. an
+   * ESP8266 reboot answered from an old cache) is cleared again.
+   */
   ended: boolean;
   attempts: number;
   lastAttemptAtMs: number;
@@ -128,12 +132,34 @@ export class ScoreboardNamesForwarder {
     });
   }
 
-  /** The court's ESP8266 reported writing these names to its Arduino. */
+  /**
+   * The court's ESP8266 reported writing these names to its Arduino.
+   *
+   * A report of OTHER names than the target means the board does not show
+   * what it should: before confirmation it is a stale ack of an earlier send
+   * (ignored); after confirmation the board has since been given other names
+   * (e.g. an older leader answering the ESP8266's boot request from a cache
+   * that missed our send). Either way the court goes back to unconfirmed with a
+   * fresh retry budget, so its next scoreboard traffic resends the target.
+   */
   public onConfirmed(courtId: string, sideA: string, sideB: string): void {
     this.guard(courtId, () => {
       const st = this.stateByCourt.get(courtId);
-      if (!st || st.confirmed) return;
-      if (st.sideA !== sideA.trim() || st.sideB !== sideB.trim()) return; // stale ack
+      if (!st) return;
+      if (st.sideA !== sideA.trim() || st.sideB !== sideB.trim()) {
+        if (st.confirmed) {
+          st.confirmed = false;
+          st.attempts = 0;
+          st.lastAttemptAtMs = 0; // the very next traffic may resend
+          this.logger.warn("Scoreboard reports other names than sent; will resend", {
+            courtId,
+            reported: [sideA.trim(), sideB.trim()],
+            target: [st.sideA, st.sideB],
+          });
+        }
+        return;
+      }
+      if (st.confirmed) return;
       st.confirmed = true;
       this.logger.info("Scoreboard names confirmed by court hardware", {
         courtId,
@@ -141,7 +167,6 @@ export class ScoreboardNamesForwarder {
         sideB,
         attempts: st.attempts,
       });
-      if (st.ended) this.stateByCourt.delete(courtId);
     });
   }
 
