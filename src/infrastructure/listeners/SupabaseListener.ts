@@ -31,6 +31,16 @@ export class SupabaseListener {
     | ((courtId: string, red: string | null, blue: string | null) => void)
     | null = null;
   private courtEndedListener: ((courtId: string) => void) | null = null;
+  // How many LIVE updates each court has had: a current-score read during which
+  // this changed is older than what is on screen and is dropped. A counter, not
+  // a clock time: the wall clock can step back (an NTP correction) and let an
+  // older read through (CodeRabbit review 2026-11-30).
+  private liveRevisionByCourt: Map<string, number> = new Map();
+  // Courts that had a live score since they were (re)subscribed: only those get
+  // the catch-up read (see loadCurrentScore).
+  private liveThisSession: Set<string> = new Set();
+  // Only the newest current-score read per court may draw.
+  private readSeqByCourt: Map<string, number> = new Map();
 
   constructor(channelName: string, tableName: string) {
     this.supabaseService = SupabaseService.getInstance();
@@ -118,6 +128,7 @@ export class SupabaseListener {
     // first update after (re)subscribing always redraws the (freshly reset)
     // transparent overlay, even if the score happens to match the old one.
     this.lastRenderedTextByCourt.delete(courtId);
+    this.liveThisSession.delete(courtId);
 
     console.log(`🎯 Subscribing to Supabase updates for court: ${courtId}`);
 
@@ -127,10 +138,55 @@ export class SupabaseListener {
       this.handleAllEvents.bind(this),
       "UPDATE",
       "public",
-      filter
+      filter,
+      0,
+      // returns the read's promise (it never rejects); the service ignores it
+      () => this.loadCurrentScore(courtId, channelName)
     );
 
     void this.fetchInitialTeamNames(courtId);
+  }
+
+  /**
+   * After a successful (re)subscribe, read this court's current row once and draw
+   * it, so a stream whose score link dropped catches up on the points it missed
+   * instead of showing the old score until the next point (2026-11-30).
+   *
+   * Only for a court that already had a live score in this session: a stream
+   * STARTS with a transparent scoreboard on purpose, so a stale score from a
+   * previous match never shows (commit 264ad2d, NodeFFmpegService), and the saved
+   * row at stream start may be that previous match (review 2026-11-30).
+   * Also dropped when a live update arrived after the read began (that one is
+   * newer), when a newer read for the court was started, or when the court was
+   * unsubscribed meanwhile. Never throws.
+   */
+  private async loadCurrentScore(courtId: string, channelName: string): Promise<void> {
+    if (!this.liveThisSession.has(courtId)) return;
+    const revisionAtAsk = this.liveRevisionByCourt.get(courtId) ?? 0;
+    const seq = (this.readSeqByCourt.get(courtId) ?? 0) + 1;
+    this.readSeqByCourt.set(courtId, seq);
+    try {
+      const { data, error } = await this.supabaseService
+        .getClient()
+        .from(this.tableName)
+        .select("*")
+        .eq("court_id", courtId)
+        .limit(1);
+      if (error) {
+        console.warn(`⚠️  Could not read the current score for court ${courtId}: ${error.message}`);
+        return;
+      }
+      const row = Array.isArray(data) ? data[0] : null;
+      if (!row) return;
+      if ((this.liveRevisionByCourt.get(courtId) ?? 0) !== revisionAtAsk) return;
+      if (this.readSeqByCourt.get(courtId) !== seq) return; // a newer read was started
+      if (!this.supabaseService.isChannelActive(channelName)) return;
+      if (!this.liveThisSession.has(courtId)) return; // unsubscribed (and maybe resubscribed) meanwhile
+      console.log(`📥 Current score read for court ${courtId} after subscribing`);
+      this.handleAllEvents({ eventType: "CURRENT", new: row });
+    } catch (e) {
+      console.warn(`⚠️  Could not read the current score for court ${courtId}: ${e instanceof Error ? e.message : String(e)}`);
+    }
   }
 
   /**
@@ -159,6 +215,7 @@ export class SupabaseListener {
     // file, which is exactly the race this PR removes. The chain cleans itself up once
     // it drains (see enqueueScoreWrite), so there is nothing to free here.
     this.lastRenderedTextByCourt.delete(courtId);
+    this.liveThisSession.delete(courtId);
 
     // The stream is over: clear the names off the physical scoreboard so the
     // next booking never shows the previous players.
@@ -175,12 +232,20 @@ export class SupabaseListener {
    * Handle UPDATE events from Supabase
    */
   private handleAllEvents(payload: any): void {
-    console.log("✏️  UPDATE event received");
+    const live = payload?.eventType !== "CURRENT";
+    if (live) console.log("✏️  UPDATE event received");
     const record = payload?.new;
-    if (record && typeof record["court_id"] === "string") {
+    const courtOf = record?.court_id;
+    if (live && typeof courtOf === "string") {
+      this.liveRevisionByCourt.set(courtOf, (this.liveRevisionByCourt.get(courtOf) ?? 0) + 1);
+      this.liveThisSession.add(courtOf);
+    }
+    if (record && typeof courtOf === "string") {
       // Raw columns, not extractScore's display placeholders. Independent of
       // the score fields: a row with names but a malformed score still counts.
-      this.emitTeamNames(record["court_id"], record["red_team"], record["blue_team"]);
+      // Also from the catch-up read (eventType CURRENT): names that changed
+      // while the link was down reach the board too; unchanged ones are deduped.
+      this.emitTeamNames(courtOf, record["red_team"], record["blue_team"]);
     }
     const score = this.extractScore(payload.new);
     if (!score) {
