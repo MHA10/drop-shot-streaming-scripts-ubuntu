@@ -223,7 +223,7 @@ test("forwarder: a confirmed board that later reports other names gets the targe
   assert.equal(sent.length, 1); // confirmed: no resend
 
   f.onConfirmed(COURT, "Old", "Pair"); // e.g. an old leader's cache on ESP8266 reboot
-  f.onCourtTraffic(COURT); // right away: no gap after a re-arm
+  f.onCourtTraffic(COURT);
   assert.deepEqual(sent.at(-1), ["Ali", "Sam"]);
   assert.equal(sent.length, 2);
 
@@ -256,3 +256,43 @@ test("forwarder: a matching report on a confirmed board changes nothing", () => 
   f.onCourtTraffic(COURT);
   assert.equal(sent.length, 1);
 });
+
+test("forwarder: a confirmed re-arm resends within 15 s of the last send", () => {
+  const { f, sent, clock } = forwarder();
+  f.handle(COURT, "Ali", "Sam");
+  f.onConfirmed(COURT, "Ali", "Sam");
+  clock.t += 1_000;
+  f.onConfirmed(COURT, "Old", "Pair");
+  f.onCourtTraffic(COURT);
+  assert.equal(sent.length, 2);
+});
+
+test("forwarder: an idle board (stream over, clear confirmed) that shows names again is cleared again", () => {
+  const { f, sent, clock } = forwarder();
+  f.handle(COURT, "Ali", "Sam");
+  f.onConfirmed(COURT, "Ali", "Sam");
+  f.end(COURT);
+  f.onConfirmed(COURT, "", ""); // the clear landed
+  clock.t += 60_000;
+  f.onCourtTraffic(COURT);
+  assert.equal(sent.length, 2); // quiet while it stays clear
+
+  f.onConfirmed(COURT, "Ali", "Sam"); // the ESP8266 rebooted and got old names back
+  f.onCourtTraffic(COURT);
+  assert.deepEqual(sent.at(-1), ["", ""]);
+  assert.equal(sent.length, 3);
+});
+
+test("listener: only the newest names read sends (a slow earlier read is dropped)", () => quietly(async () => {
+  const svc = fakeService();
+  const { l, board } = wired(svc);
+  svc.row = names("OLD", "PAIR");
+  l.subscribeToCourt(COURT); // read #1 sees OLD, but is slow
+  svc.row = names("NEW", "PAIR"); // renamed before the channel joined: no UPDATE
+  svc.onSubscribed(); // read #2 at SUBSCRIBED
+  svc.reads[1].resolve({ data: svc.row, error: null }); // #2 lands first
+  await tick();
+  svc.reads[0].resolve({ data: names("OLD", "PAIR"), error: null }); // #1 lands last
+  await tick();
+  assert.deepEqual(board, ["NEW | PAIR"]); // not ["NEW | PAIR", "OLD | PAIR"]
+}));

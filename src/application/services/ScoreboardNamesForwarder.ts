@@ -71,7 +71,11 @@ interface CourtNamesState {
   sideB: string;
   /** The board reported writing exactly these names. */
   confirmed: boolean;
-  /** Set by end(): a clear for a stream that is over; forgotten once confirmed. */
+  /**
+   * Set by end(): a clear for a stream that is over. Kept after it is
+   * confirmed, so an idle board that later reports other names (e.g. an
+   * ESP8266 reboot answered from an old cache) is cleared again.
+   */
   ended: boolean;
   attempts: number;
   lastAttemptAtMs: number;
@@ -163,7 +167,6 @@ export class ScoreboardNamesForwarder {
         sideB,
         attempts: st.attempts,
       });
-      if (st.ended) this.stateByCourt.delete(courtId);
     });
   }
 

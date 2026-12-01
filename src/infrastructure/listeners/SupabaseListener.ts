@@ -47,6 +47,9 @@ export class SupabaseListener {
   // Stream start and stop events run in parallel, so a stop and the next start
   // of the same court can overlap (Hamza's probe, 2026-12-01).
   private sessionByCourt: Map<string, number> = new Map();
+  // Only the newest names read per court may send (there are several per
+  // subscribe: at subscribe, at SUBSCRIBED, and after each reconnect).
+  private namesReadSeqByCourt: Map<string, number> = new Map();
 
   constructor(channelName: string, tableName: string) {
     this.supabaseService = SupabaseService.getInstance();
@@ -97,12 +100,17 @@ export class SupabaseListener {
    * - the court was unsubscribed: it would put the previous players back on
    *   the board after the stop's clear;
    * - a newer session started: that session's own read decides;
-   * - a live UPDATE arrived: it carries newer names than this read.
+   * - a live UPDATE arrived: it carries newer names than this read;
+   * - a newer names read started: it saw the row later. Without this, a slow
+   *   read from before a name change can land after a fast later one and put
+   *   the old names back (Hamza's probe, 2026-12-01).
    */
   private async fetchInitialTeamNames(courtId: string, channelName: string): Promise<void> {
     if (!this.teamNamesListener) return;
     const sessionAtAsk = this.sessionByCourt.get(courtId) ?? 0;
     const revisionAtAsk = this.liveRevisionByCourt.get(courtId) ?? 0;
+    const seq = (this.namesReadSeqByCourt.get(courtId) ?? 0) + 1;
+    this.namesReadSeqByCourt.set(courtId, seq);
     try {
       const client = this.supabaseService.getClient?.();
       if (!client) return;
@@ -115,6 +123,7 @@ export class SupabaseListener {
       if ((this.sessionByCourt.get(courtId) ?? 0) !== sessionAtAsk) return;
       if (!this.supabaseService.isChannelActive(channelName)) return;
       if ((this.liveRevisionByCourt.get(courtId) ?? 0) !== revisionAtAsk) return;
+      if (this.namesReadSeqByCourt.get(courtId) !== seq) return; // a newer read was started
       const row = data as Record<string, unknown>;
       this.emitTeamNames(courtId, row["red_team"], row["blue_team"]);
     } catch (err) {
