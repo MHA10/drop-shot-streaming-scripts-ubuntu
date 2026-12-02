@@ -356,12 +356,14 @@ setup_log_rotation() {
     fi
     
     # Configure log rotation settings
-    pm2 set pm2-logrotate:max_days 3 || error_exit "Failed to set log retention days"
+    # pm2-logrotate has no age-based setting: retain counts rotated FILES per log
+    # (30 is its default). A quiet log keeps about 30 days, a chatty one fewer.
+    pm2 set pm2-logrotate:retain 30 || error_exit "Failed to set log retention count"
     pm2 set pm2-logrotate:compress true || error_exit "Failed to enable log compression"
     pm2 set pm2-logrotate:rotateInterval '0 0 * * *' || error_exit "Failed to set rotation interval"
     pm2 set pm2-logrotate:max_size 10M || error_exit "Failed to set max log size"
     
-    log "INFO" "Log rotation configured: 3-day retention, daily rotation, compression enabled."
+    log "INFO" "Log rotation configured: last 30 rotated files per log, daily or 10M rotation, compression enabled."
 }
 
 #==============================================================================

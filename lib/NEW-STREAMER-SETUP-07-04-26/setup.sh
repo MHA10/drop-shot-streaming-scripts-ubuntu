@@ -319,13 +319,13 @@ else
 fi
 
 log_info "Applying log rotation settings..."
-pm2 set pm2-logrotate:max_days 3
+pm2 set pm2-logrotate:retain 30   # rotated files per log (no age-based setting exists)
 pm2 set pm2-logrotate:compress true
 pm2 set pm2-logrotate:rotateInterval '0 0 * * *'
 pm2 set pm2-logrotate:max_size 10M
 
 log_info "Settings applied:"
-echo "    - Retention:  3 days"
+echo "    - Retention:  last 30 rotated files per log"
 echo "    - Max size:   10MB per file"
 echo "    - Rotation:   Daily at midnight"
 echo "    - Compress:   Enabled"

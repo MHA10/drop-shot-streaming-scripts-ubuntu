@@ -247,8 +247,9 @@ pm2 flush
 ```bash
 pm2 install pm2-logrotate
 
-# Optional: keep logs for 3 days, rotate at 10 MB
-pm2 set pm2-logrotate:retain 3
+# Optional: keep the last 30 rotated files per log, rotate at 10 MB
+# (retain counts files, not days; pm2-logrotate has no age-based setting)
+pm2 set pm2-logrotate:retain 30
 pm2 set pm2-logrotate:max_size 10M
 pm2 set pm2-logrotate:compress true
 ```
