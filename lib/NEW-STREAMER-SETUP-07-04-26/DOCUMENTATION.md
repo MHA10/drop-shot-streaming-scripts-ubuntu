@@ -299,7 +299,7 @@ A reel is roughly 20 seconds from trigger to rendered on a 4-core box.
 ## Log Rotation Settings
 | Setting | Value |
 |---------|-------|
-| Retention | 3 days |
+| Retention | last 30 rotated files per log (`retain 30`) |
 | Max file size | 10MB |
 | Rotation schedule | Daily at midnight |
 | Compression | Enabled |
