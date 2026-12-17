@@ -23,14 +23,22 @@ carries on from the step it was in, never from the start.
   markers a restart would redo an hour of work.
 - "PROGRESS <pct> <step>" lines on stdout are how the runner shows % in its ledger.
 - Every step's own output goes to <job_dir>/log.txt, so a failure can be read later.
+- A marker is written only after everything the step saved is on the disk, and at start
+  the saved pieces of the people and looks steps are checked again (saved_whole.py):
+  the box loses power several times a day, and a marker from an older copy of this
+  script could outlive the files it vouches for (box, 2026-12-09: the next step crashed).
 
 ── DO NOT ──
 - Don't write outside <job_dir>.
 - Don't remove a step's marker check: the runner relies on re-runs being cheap.
+- Don't run this by hand on a job whose video is already deleted: if the re-check finds
+  a broken piece, the people step needs the video to redo it.
 """
-import json, os, re, subprocess, sys, time
+import glob, json, os, re, subprocess, sys, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)  # -I leaves this folder off the path
+from saved_whole import looks_whole, part_whole  # noqa: E402
 job = sys.argv[1]
 J = json.load(open(os.path.join(job, "job.json")))
 PY = sys.executable
@@ -69,6 +77,26 @@ def say(msg):
 def progress(pct, step):
     print(f"PROGRESS {pct:.0f} {step}", flush=True)
 
+
+def forget_from(step):
+    """Drop the markers of this step and every later one, so they run again."""
+    names = [n for n, _, _ in STEPS]
+    for n in names[names.index(step):]:
+        try:
+            os.remove(os.path.join(job, f".done-{n}"))
+        except FileNotFoundError:
+            pass
+
+
+# After a power cut: re-check the pieces earlier runs marked done. Only broken pieces are
+# redone (detect_people.py and looks.py skip whole ones), so this costs a few seconds of reading.
+parts = sorted(glob.glob(os.path.join(PEOPLE, "part_*")))
+if os.path.exists(os.path.join(job, ".done-people")) and not all(part_whole(p) for p in parts):
+    say("re-check: a saved piece of the people step is incomplete (power cut?): it and the later steps run again")
+    forget_from("people")
+elif os.path.exists(os.path.join(job, ".done-looks")) and not all(looks_whole(p) for p in parts):
+    say("re-check: a saved looks file is incomplete (power cut?): the looks step and the later ones run again")
+    forget_from("looks")
 
 before = 0.0
 for name, share, cmd in STEPS:
@@ -110,6 +138,11 @@ for name, share, cmd in STEPS:
         say(f"step {name} FAILED (exit {rc}) after {time.time() - t0:.0f} s")
         print(f"FAILED {name} exit {rc}", flush=True)
         sys.exit(1)
+    # Everything the step wrote must be on the disk before its marker says "done": the system can
+    # hold fresh data in memory for up to about 30 s, and a power cut in that time would leave the
+    # marker but short or empty files, so a re-run skips the step and the next one crashes or
+    # reads half a file (Hello Padel box, 2026-12-09). A lost marker only re-runs the step.
+    os.sync()
     open(mark, "w").write(f"{time.time() - t0:.0f} s\n")
     say(f"step {name} done in {time.time() - t0:.0f} s")
     before += share

@@ -14,6 +14,8 @@ Both vectors are unit length, so 1 - (a . b) is how different two looks are.
 """
 import argparse, csv, glob, os, sys
 import cv2, numpy as np
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # -I leaves this folder off the path
+from saved_whole import looks_whole  # noqa: E402
 
 ap = argparse.ArgumentParser()
 ap.add_argument("people_dir")
@@ -102,8 +104,12 @@ def model_vecs(ims, masks):
 
 for p in sorted(glob.glob(os.path.join(a.people_dir, "part_*"))):
     out = os.path.join(p, "looks.npz")
-    if not os.path.exists(os.path.join(p, "DONE")) or os.path.exists(out):
+    # existing is not enough: a power cut just after an older copy of this script saved one left it
+    # empty (Hello Padel box, 2026-12-09), and the grouping step crashed on it (saved_whole.py)
+    if not os.path.exists(os.path.join(p, "DONE")) or looks_whole(p):
         continue
+    if os.path.exists(out):
+        print(f"{os.path.basename(p)}: saved looks.npz incomplete (power cut?), doing it again", flush=True)
     rows = list(csv.DictReader(open(os.path.join(p, "dets.csv"))))
     idx = np.fromfile(os.path.join(p, "crops.idx"), np.int64).reshape(-1, 2)
     # a 10-minute piece with nobody on court has an empty picture file, which np.memmap can't open (box, 2026-11-24)
@@ -129,8 +135,16 @@ for p in sorted(glob.glob(os.path.join(a.people_dir, "part_*"))):
             which.append(i)
         if ims:
             model[which] = model_vecs(ims, masks)
-    # write then rename: a stop mid-write must not leave a half file that later runs skip (review 2026-11-22)
+    # write then rename: a stop mid-write must not leave a half file that later runs skip (review 2026-11-22).
+    # The data must be on the disk before the rename: otherwise a power cut can keep the rename but
+    # not the data, leaving an empty looks.npz (box, 2026-12-09).
     tmp = out[:-4] + ".tmp.npz"
     np.savez(tmp, colour=colour, model=model, ok=ok)
+    fd = os.open(tmp, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
     os.replace(tmp, out)
+    os.sync()  # and the rename itself
     print(f"{os.path.basename(p)}: {n} sightings, {(ok.mean() * 100 if n else 0):.0f}% measurable", flush=True)

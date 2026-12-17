@@ -11,7 +11,9 @@ background picture's size first, so --poly/--court are in that picture's pixels
 
 Works in 30-minute parts (out_dir/part_000, part_001, ...). A part that
 finished has a DONE file and is skipped on a re-run, so a Mac restart or a
-stopped run only loses the part it was in.
+stopped run only loses the part it was in. Its files are on the disk before
+DONE is written, and a part whose DONE or files turn out short (a power cut
+on an older copy of this script) is done again rather than skipped.
 
 Each part holds:
   dets.csv    one row per person kept: frame (global, at --fps), t_sec, box, conf
@@ -29,6 +31,7 @@ sys.path.insert(0, HERE)
 import cv2  # noqa: E402
 import numpy as np  # noqa: E402
 import track_players as tp  # noqa: E402
+from saved_whole import part_whole  # noqa: E402
 
 ap = argparse.ArgumentParser()
 ap.add_argument("video")
@@ -152,10 +155,17 @@ def run_part(k, s, e, pdir):
     if proc.returncode != 0:
         sys.exit(f"ffmpeg failed on part {k} (exit {proc.returncode})")
     np.array(idx, np.int64).reshape(-1, 2).tofile(os.path.join(pdir, "crops.idx"))
+    # The part's files must be on the disk before DONE says so. The system can hold freshly written
+    # data in memory for up to about 30 s; a power cut then leaves DONE in place but the files short
+    # or empty (Hello Padel box, 2026-12-09: the next step crashed on an empty file).
+    os.sync()
     # write then rename: an empty DONE (stopped mid-write) would break the grouping step later
     with open(os.path.join(pdir, "DONE.tmp"), "w") as fdone:
         fdone.write(f"{s:.1f} {e:.1f} frames={n_frames} people={n_dets} secs={time.time() - t0:.0f}\n")
+        fdone.flush()
+        os.fsync(fdone.fileno())
     os.replace(os.path.join(pdir, "DONE.tmp"), os.path.join(pdir, "DONE"))
+    os.sync()  # and the rename itself
     print(f"part {k} done: {n_frames} frames, {n_dets} people, {time.time() - t0:.0f} s", flush=True)
 
 
@@ -165,9 +175,16 @@ k, s = 0, a.start_sec
 while s < end - 0.5:
     e = min(end, s + step)
     pdir = os.path.join(a.out_dir, f"part_{k:03d}")
-    if os.path.exists(os.path.join(pdir, "DONE")):
+    if part_whole(pdir):  # a DONE alone is not enough after a power cut (saved_whole.py)
         print(f"part {k} already done, skipping", flush=True)
     else:
+        if os.path.exists(os.path.join(pdir, "DONE")):
+            print(f"part {k}: saved files incomplete (power cut?), doing it again", flush=True)
+        # A looks file can only describe old files of this part: it goes first, DONE last, so a
+        # stop between the two still leaves DONE to say "check this part again".
+        for name in ("looks.npz", "looks.tmp.npz", "DONE"):
+            if os.path.exists(os.path.join(pdir, name)):
+                os.remove(os.path.join(pdir, name))
         run_part(k, s, e, pdir)
     k, s = k + 1, e
 print("all parts done", flush=True)
