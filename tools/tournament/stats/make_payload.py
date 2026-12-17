@@ -21,13 +21,17 @@ so it can be sent later (staging to test, production for real) without redoing a
 - No match ID: the backend links the record to the live match on that court at
   capturedAt (match-stats.service.ts matchCovering), so capturedAt is the middle of the match.
 - Players claim their slot afterwards ("that's me"); the backend keeps claims open 14 days.
+- Each team also gets its own numbers (gap between partners, formation), and each player's
+  time at the net and at the back is counted by the same rule: team_shape.py. Missed until
+  2026-12-16, so the app's "With your partner" section stayed hidden.
 - The scoreboard's team names can't be told apart by court end, so they go in slots.json
   for a person, not into the payload.
 
 ── WHY IT'S BUILT THIS WAY (change at your peril) ──
 - Stats are added up exactly like the who's-who page does (people-template.html
-  combine()): sums for distance, sprints, net/back time; max for top speed; time-weighted
+  combine()): sums for distance and sprints; max for top speed; time-weighted
   mean speed. Two different sums for the same card would make the page and the app disagree.
+  Net and back time are the one exception: the page still counts them with the old 3 m rule.
 - Teams come from who shares a half with whom over the match, not from each card's own
   half: teams swap ends every 2 games, so a card's half alone says nothing; partners are
   always on the same half at the same time.
@@ -47,6 +51,9 @@ import sys
 
 import cv2
 import numpy as np
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
 
 SLOTS = ["A", "B", "C", "D"]
 MIN_ON_S = 20.0          # scraps shorter than this (people crossing) are left out, like on the page
@@ -194,7 +201,7 @@ if pairs[1] and abs(far_share(pairs[0]) - far_share(pairs[1])) < 0.3:
 # ── 3. stats per player, added up like the page's combine() ──
 def combine(ms):
     t = dict(on_s=0.0, seen=0, stat_s=0.0, dist_m=0.0, lat_m=0.0, sprints=0, top_ms=0.0, mean_w=0.0,
-             net_s=0.0, back_s=0.0, n=0, sx=0.0, sy=0.0, left=0, cells=np.zeros(100, int))
+             n=0, sx=0.0, sy=0.0, left=0, cells=np.zeros(100, int))
     for i in ms:
         for k in persons[i]["pieces"]:
             q = pieces[k]
@@ -208,8 +215,6 @@ def combine(ms):
             t["sprints"] += q["sprints"]
             t["top_ms"] = max(t["top_ms"], q["top_ms"])
             t["mean_w"] += q["mean_ms"] * q["on_s"]
-            t["net_s"] += q["net_s"]
-            t["back_s"] += q["back_s"]
             t["n"] += q["n"]
             t["sx"] += q["sx"]
             t["sy"] += q["sy"]
@@ -219,7 +224,7 @@ def combine(ms):
     return t
 
 
-def api_stats(t, team):
+def api_stats(t, team, zone):
     s = {"team": team}
     if t["stat_s"] > 0:
         s.update({
@@ -228,11 +233,13 @@ def api_stats(t, team):
             "mean_speed_ms": round(t["mean_w"] / t["stat_s"], 2),
             "top_speed_ms": round(t["top_ms"], 2),
             "sprints": int(t["sprints"]),
-            "time_at_net_s": round(t["net_s"], 1),
-            "time_at_net_pct": round(100 * t["net_s"] / t["stat_s"], 1),
-            "time_at_back_s": round(t["back_s"], 1),
-            "time_at_back_pct": round(100 * t["back_s"] / t["stat_s"], 1),
+            # share of the 1 m squares on their own 10x10 m half they stood on: the page's
+            # "Own half covered"; the app's "Court covered" shows "-%" without it
+            "court_coverage_pct": float(np.count_nonzero(t["cells"])),
         })
+        if zone:   # without it the app shows "-": better than the old 3 m number
+            s.update({f"time_at_{k}_s": round(zone[k] * t["stat_s"], 1) for k in ("net", "back")})
+            s.update({f"time_at_{k}_pct": round(100 * zone[k], 1) for k in ("net", "back")})
     if t["n"]:
         left = 100 * t["left"] / t["n"]
         s.update({
@@ -256,6 +263,42 @@ for team, pair in zip(("far", "near"), pairs):
     for letter, k in zip(letters, pair):
         slot_of[letter] = (k, team)
 
+# ── 3b. where they stood: time at the net / at the back, and the team numbers (team_shape.py) ──
+def stood():
+    """({slot: net/back shares}, {team: its numbers}); whatever is missing has its reason in checks."""
+    teams = {}
+    try:
+        import team_shape   # in here on purpose: a missing or cut-short copy must not stop the match
+        from track_players import CourtModel
+        court = CourtModel(*[float(v) for v in J["court"].split(",")])
+        dirs = [p if os.path.exists(os.path.join(p, "dets.csv")) else os.path.join(job, "people", os.path.basename(p))
+                for p in P["parts"]]   # the box's path, or a copy of the job elsewhere
+        piece_of = np.load(os.path.join(WHO, "piece_of.npy"))
+        # the painted lines belong to one outline: look them up by it, not by the court's name
+        lines = next((c.get("lines_y") for c in load(os.path.join(HERE, "courts.json"), {}).values()
+                      if isinstance(c, dict) and c.get("court") == J["court"]), None)
+        if not lines:   # uncorrected, court 1's net time is 5-12 points too low: send none instead
+            raise LookupError("no lines_y for this court outline in courts.json")
+        seen = team_shape.positions(dirs, piece_of, court, lines)
+        n = int(seen[0].max()) + 1
+        tracks = {s: team_shape.track(seen, piece_of, [k for i in top[q] for k in persons[i]["pieces"]], n)
+                  for s, (q, _) in slot_of.items()}
+        zone = {s: team_shape.zones(t) for s, t in tracks.items()}
+        for team in ("far", "near"):
+            pair = [tracks[s] for s, (_, tm) in slot_of.items() if tm == team]
+            st = team_shape.pair_stats(*pair, FPS) if len(pair) == 2 else None
+            if st:
+                teams[team] = st
+            else:
+                checks.append(f"no team numbers for the {team} team: " + (
+                    "partners not seen together long enough" if len(pair) == 2 else "fewer than 2 players found"))
+    except Exception as e:  # noqa: BLE001  the 4 players' other stats must still go out
+        checks.append(f"net time and team numbers missing: {type(e).__name__}: {e}")
+        return {}, {}   # all or nothing: half of them would contradict each other in the app
+    return zone, teams
+
+
+zone_of, team_stats = stood()
 out_dir = os.path.join(job, "api")
 os.makedirs(out_dir, exist_ok=True)
 
@@ -308,7 +351,7 @@ for letter in SLOTS:
     k, team = slot_of[letter]
     ms = top[k]
     t = combine(ms)
-    players_api[letter] = api_stats(t, team)
+    players_api[letter] = api_stats(t, team, zone_of.get(letter))
     if t["stat_s"] >= 60 and t["dist_m"] / (t["stat_s"] / 60) < 10:   # the page's "hardly moved" rule
         checks.append(f"slot {letter} hardly moved (under 10 m a minute): maybe not a player")
     st = strip(ms)
@@ -344,7 +387,8 @@ payload = {
         "source": "dropshot-tournament-box",
         "duration_s": J.get("duration_s"),
         "players": players_api,
-        "teams": {team: {"players": [s for s, (_, tm) in slot_of.items() if tm == team]} for team in ("far", "near")},
+        "teams": {team: {"players": [s for s, (_, tm) in slot_of.items() if tm == team], **team_stats.get(team, {})}
+                  for team in ("far", "near")},
     },
 }
 

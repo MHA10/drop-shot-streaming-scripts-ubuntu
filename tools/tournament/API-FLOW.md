@@ -8,12 +8,12 @@ What has to happen for a player to see their stats in the app, which backend rou
 |---|------|--------------------|-------|-----|--------|
 | 1 | A match is started, scored and ended on Farooq's screen | `POST /padel-grounds/:groundId/courts/:courtId/live-match`, `PATCH …/live-match/:matchId/score`, `POST …/:matchId/end` | venue login | Farooq's screen | live tonight (production) |
 | 2 | The box records the court, logs the match, works out stats | none (Supabase `score_board` realtime) | Supabase anon key | box: ds-recorder, ds-match-log, ds-stats | running tonight |
-| 3 | The 4 player slots per match, in the route's exact shape | none (saved to disk) | none | box: `stats/make_payload.py` | built 22 Nov |
+| 3 | The 4 player slots per match, and how each pair played together, in the route's exact shape | none (saved to disk) | none | box: `stats/make_payload.py` + `stats/team_shape.py` | built 22 Nov; net time and team numbers 17 Dec |
 | 4 | Pictures and heatmaps uploaded | Cloudinary | Cloudinary login (on the box) | `send_stats.mjs` | built 23 Nov, tested against a fake Cloudinary |
 | 5 | The match's stats sent | `POST /padel-grounds/:groundId/courts/:courtId/stats` | `x-streaming-api-key` (box) | `send_stats.mjs` | built 23 Nov; the route is on production for Hello Padel only since 23 Nov (Farooq) |
 | 6 | Backend links the stats to the match | automatic: the live match on that court at `capturedAt` (or `matchId` if given) | none | backend | built (staging) |
 | 7 | **Players are emailed "stats ready"** | automatic on the first save | none | backend | built (staging) |
-| 8 | A player sees the match and says "that's me" | `GET /me/match-stats/to-annotate`, `POST /me/match-stats/:id/claim` (`{slot}`), `PUT /me/match-stats/:id/slots/:slot` | player login | app | API built (staging); app screen unknown |
+| 8 | A player sees the match and says "that's me" | `GET /me/match-stats/to-annotate`, `POST /me/match-stats/:id/claim` (`{slot}`), `PUT /me/match-stats/:id/slots/:slot` | player login | app | API built; app screen ready (Farooq, 29 Nov) |
 | 9 | The venue fills or fixes slots | `GET /padel-grounds/:id/match-stats`, `PUT …/match-stats/:id/slots/:slot` | venue login + feature switch + tier | venue portal | API built (staging) |
 
 Rules that matter for testing (read in `match-stats.service.ts` / `engines/slots.ts`):

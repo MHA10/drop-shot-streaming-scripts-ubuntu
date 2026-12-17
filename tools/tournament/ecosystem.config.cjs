@@ -33,8 +33,8 @@
 // stream pages (checked 2026-11-24 with the venue: the Court 2 stream's court id is a7139753,
 // and Court 1's board sends 1ffe7135). A label lives in three places that must change together:
 // its camera in ~/dropshot-tournament/cameras.env, its court id in BOTH ds-match-log's --court
-// below and stats/courts.json (court_id), and its outline in stats/courts.json (fitted on that
-// camera's picture). Stats are sent under the court id, so a camera paired with the other
+// below and stats/courts.json (court_id), and its outline and painted lines in stats/courts.json
+// (poly, court, lines_y: measured on that camera's picture). Stats are sent under the court id, so a camera paired with the other
 // court's id would put one court's players on the other court's page. (ds-stats refuses a
 // match whose two court ids disagree.)
 //   court1 = 1ffe7135-b170-49f4-a433-6218d88c07d0  camera 192.168.0.111

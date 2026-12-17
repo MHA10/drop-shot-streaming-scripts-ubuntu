@@ -18,8 +18,9 @@ block per player plus one per team.
   net on the 10 m line. Width is exact; depth is a net-anchored estimate (see
   below) — quote it as an estimate, not a survey.
 - "At the net" and "at the back glass" are the front and back 3 m of a player's
-  own half — the 3 m matches the real service line, so the zones are the ones a
-  padel player already thinks in.
+  own half. At the back that is the painted service line (3.05 m from the glass). At
+  the net 3 m is too strict: players stand 2.5-5 m from it, so what the app gets is
+  counted with 6 m instead (team_shape.py, 2026-12-17).
 - Teams are the two partners {A,B} and {C,D} as labelled at the tracker's lock
   frame (far pair / near pair at that moment). Partners never cross the net
   DURING a game, but pairs CHANGE ENDS every two games, so over a match each
@@ -102,7 +103,7 @@ from track_players import CourtModel, LABELS  # noqa: E402
 COURT_W_M = 10.0          # padel court width, exact
 COURT_L_M = 20.0          # length, baseline to baseline
 NET_M = 10.0              # net on the midline
-ZONE_M = 3.0              # front/back band = service-line distance
+ZONE_M = 3.0              # front/back band; the back one is the service line
 TEAMS = {"far": ("A", "B"), "near": ("C", "D")}
 
 
