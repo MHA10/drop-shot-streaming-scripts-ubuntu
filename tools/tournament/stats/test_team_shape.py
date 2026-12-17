@@ -3,6 +3,7 @@
 import json
 import os
 import sys
+import tempfile
 import unittest
 
 import numpy as np
@@ -41,6 +42,38 @@ class Lines(unittest.TestCase):
         court = CourtModel(*[float(v) for v in c["court"].split(",")])
         Y = ts.to_painted_line(np.array([5., 5., 5.]), np.array([10., -5., 25.]), np.array([True, True, False]), court, c["lines_y"])
         np.testing.assert_allclose(Y, [10, 0, 20])
+
+
+    def test_lines_are_found_by_the_outline(self):
+        for c in COURTS.values():
+            self.assertEqual(ts.lines_for(c["court"]), c["lines_y"])
+        self.assertIsNone(ts.lines_for("1,2,3,4,5,6,7"))
+
+    def test_damaged_or_mistyped_lines_are_not_used_and_never_crash(self):
+        c, good = COURTS["court1"], COURTS["court1"]["lines_y"]
+        near, far, glass = good["service_near"], good["service_far"], good["glass_far"]
+        entry = lambda **lines: json.dumps({"_about": "x", "other": COURTS["court2"], "this": {**c, "lines_y": {**good, **lines}}})
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "courts.json")
+            for why, text, want in (
+                    ("good", entry(), good), ("empty file", "", None), ("cut short", '{"court1": {', None), ("zeros", "\0" * 40, None),
+                    ("a list", "[]", None), ("null", "null", None), ("a number", "5", None),
+                    ("no lines", json.dumps({"court1": {"court": c["court"]}}), None),
+                    ("lines are a list", json.dumps({"court1": {**c, "lines_y": [1, 2, 3]}}), None),
+                    ("a line missing", json.dumps({"court1": {**c, "lines_y": {"service_far": far, "glass_far": glass}}}), None),
+                    ("two numbers", entry(service_far=far[:2]), None),
+                    ("two numbers everywhere", entry(service_far=far[:2], service_near=near[:2], glass_far=glass[:2]), None),
+                    ("a word", entry(glass_far=[155, "l47", 157]), None),
+                    ("615 typed as 315", entry(service_near=[583, 315, 582]), None),
+                    ("582 typed as 982", entry(service_near=[583, 615, 982]), None),
+                    ("176 typed as 276", entry(service_far=[183, 276, 186]), None),
+                    ("far and near swapped", entry(service_far=near, service_near=far), None),
+                    ("glass and service line swapped", entry(service_far=glass, glass_far=far), None)):
+                with self.subTest(why):
+                    with open(path, "w") as fh:
+                        fh.write(text)
+                    self.assertEqual(ts.lines_for(c["court"], path), want)
+            self.assertIsNone(ts.lines_for(c["court"], os.path.join(d, "not-here.json")))
 
 
 class Pair(unittest.TestCase):

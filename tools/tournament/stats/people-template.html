@@ -287,7 +287,7 @@ function card(rootId, members) {
     <div class="body">
       <table class="st">
         <tr><td>Distance run</td><td class="v">${t.stat_s ? (t.dist_m / 1000).toFixed(2) + ' km' : '–'}</td></tr>
-        <tr><td>Sprints (4 m+ in a second)</td><td class="v">${t.stat_s ? t.sprints : '–'}</td></tr>
+        <tr><td>Sprints (3 m+ in a second)</td><td class="v">${t.stat_s ? t.sprints : '–'}</td></tr>
         <tr><td>Top speed</td><td class="v">${t.stat_s ? (t.top_ms * 3.6).toFixed(0) + ' km/h' : '–'}</td></tr>
         <tr><td>Time near the net</td><td class="v">${t.stat_s ? net.toFixed(0) + '%' : '–'}</td></tr>
         <tr><td>Time at the back glass</td><td class="v">${t.stat_s ? back.toFixed(0) + '%' : '–'}</td></tr>

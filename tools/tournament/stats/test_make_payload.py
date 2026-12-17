@@ -66,7 +66,7 @@ class Payload(unittest.TestCase):
                      back_s=2.0, n=n, sx=n * 3.0, sy=n * 5.0, cells={"5": n, "6": 1})
         when = [{"start": h * n, "end": h * n + n - 1} for h in (0, 1)]
         write(json.dumps({
-            "fps": FPS, "parts": ["/not/here/part_000", "/not/here/part_001"],
+            "fps": FPS, "parts": ["/not/here/part_000", "/not/here/part_001"], "lines_y": c["lines_y"],
             # "left" puts the one at the net first in each pair: A and C
             "pieces": [{"id": k, **when[k // 4], "far": n if k % 4 < 2 else 0, "left": n - k % 4, **stats} for k in range(8)],
             "persons": [{"id": k + 1, "pieces": [k], "on_s": n / FPS, **when[k // 4], "pictures": []} for k in range(8)],
@@ -90,6 +90,16 @@ class Payload(unittest.TestCase):
         self.assertEqual((s["teams"]["far"]["players"], s["teams"]["near"]["players"]), (["A", "B"], ["C", "D"]))
         self.assertEqual(s["players"]["A"]["court_coverage_pct"], 2.0)
         self.assertEqual(checks, [])
+
+    def test_uncorrected_distances_are_sent_with_a_note(self):
+        people = read(self.job, "who", "people.json")
+        del people["lines_y"]
+        for why, lines in (("grouped before the correction existed", {}), ("court without lines", {"lines_y": None})):
+            with self.subTest(why):
+                write(json.dumps({**people, **lines}), self.job, "who", "people.json")
+                s, checks = self.run_it()
+                self.assertEqual([p["distance_m"] for p in s["players"].values()], [100.0] * 4)
+                self.assertEqual(len([c for c in checks if "not corrected to the painted lines" in c]), 1, checks)
 
     def test_anything_missing_sends_the_players_without_net_time_or_team_numbers(self):
         dets, code = os.path.join(self.job, "people", "part_000", "dets.csv"), os.path.join(self.code, "team_shape.py")

@@ -8,7 +8,7 @@ What has to happen for a player to see their stats in the app, which backend rou
 |---|------|--------------------|-------|-----|--------|
 | 1 | A match is started, scored and ended on Farooq's screen | `POST /padel-grounds/:groundId/courts/:courtId/live-match`, `PATCH …/live-match/:matchId/score`, `POST …/:matchId/end` | venue login | Farooq's screen | live tonight (production) |
 | 2 | The box records the court, logs the match, works out stats | none (Supabase `score_board` realtime) | Supabase anon key | box: ds-recorder, ds-match-log, ds-stats | running tonight |
-| 3 | The 4 player slots per match, and how each pair played together, in the route's exact shape | none (saved to disk) | none | box: `stats/make_payload.py` + `stats/team_shape.py` | built 22 Nov; net time and team numbers 17 Dec |
+| 3 | The 4 player slots per match, and how each pair played together, in the route's exact shape | none (saved to disk) | none | box: `stats/piece_numbers.py` + `stats/team_shape.py` + `stats/make_payload.py` | built 22 Nov; net time and team numbers 17 Dec; distances corrected to the painted lines built 17 Dec |
 | 4 | Pictures and heatmaps uploaded | Cloudinary | Cloudinary login (on the box) | `send_stats.mjs` | built 23 Nov, tested against a fake Cloudinary |
 | 5 | The match's stats sent | `POST /padel-grounds/:groundId/courts/:courtId/stats` | `x-streaming-api-key` (box) | `send_stats.mjs` | built 23 Nov; the route is on production for Hello Padel only since 23 Nov (Farooq) |
 | 6 | Backend links the stats to the match | automatic: the live match on that court at `capturedAt` (or `matchId` if given) | none | backend | built (staging) |
@@ -35,7 +35,25 @@ All under `~/dropshot-tournament` on the Hello Padel box:
 | Per match: the match as the log saw it + its scoreboard changes | `stats-out/<job>/match.json` | step 1 on staging (recreate the match score by score), step 6 |
 | Per match: the exact request body, pictures, heatmaps, collage, slot notes | `stats-out/<job>/api/` (`payload.json`, `upload.json`, `player-*.jpg`, `heat-*.png`, `collage.jpg`, `slots.json`) | steps 4–5 |
 
-Nothing else here is deleted by these programs. Every step writes its own outputs and leaves the earlier ones alone, so any step after the video ones can be re-run (better team split, fixed slots) without losing what came before. A copy of everything except the video is pulled to the Mac while no court is live (`~/dropshot-stats-work/hello-padel-2026-11-22/`).
+Nothing else here is deleted by these programs. Every step writes its own outputs and leaves the earlier ones alone, so any step after the video ones can be re-run (better team split, fixed slots) without losing what came before. Two exceptions: the group and suggest steps rewrite `who/people.json` and `who/suggest.json`, so joins made by hand are lost; and `piece_numbers.py` replaces the numbers in `who/people.json` (next section). A copy of everything except the video is pulled to the Mac while no court is live (`~/dropshot-stats-work/hello-padel-2026-11-22/`).
+
+## New numbers for a finished match
+
+After a change in how distances are worked out, or after a court's painted lines were measured for the first time (`stats/courts.json`, `lines_y`). Run on the box; needs no video and leaves who is who, hand-made joins and pictures alone:
+
+```
+cd ~/dropshot-tournament
+PY=stats-venv/bin/python; J=stats-out/<job>
+mkdir -p backup-<date>/<job> && cp -a $J/api $J/who $J/whos-who.html backup-<date>/<job>/      # first: the steps below overwrite them
+$PY -I stats/piece_numbers.py $J                                   # new numbers in who/people.json
+$PY -I stats/make_payload.py $J                                    # rewrites payload, pictures and slots.json in api/
+$PY -I stats/build_people_page.py $J/who/people.json stats/people-template.html $J/whos-who.html --title "<title in job.json>" --key "<key in job.json>"
+```
+
+- Before sending it again, check that every letter in `api/slots.json` still has the same person numbers: players have claimed letters, not names.
+- Only with lines measured while the camera stood as it did in that match. The lines a match used are saved in its `who/people.json` (`lines_y`). If the court's outline was redrawn since, the redo refuses (it looks the court up by the outline in `job.json`).
+
+**A new court, or a camera that was moved or replaced:** take one picture of the empty court from the camera, and measure its outline and its `lines_y` on it (`stats/courts.json` says how). Draw both back on the picture to check them.
 
 ## Testing the whole flow on staging (later)
 

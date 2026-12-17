@@ -32,6 +32,8 @@ so it can be sent later (staging to test, production for real) without redoing a
   combine()): sums for distance and sprints; max for top speed; time-weighted
   mean speed. Two different sums for the same card would make the page and the app disagree.
   Net and back time are the one exception: the page still counts them with the old 3 m rule.
+- people.json's numbers are already corrected to the painted lines when it has "lines_y"
+  (piece_numbers.py): don't correct them again here. Without it, checks says so.
 - Teams come from who shares a half with whom over the match, not from each card's own
   half: teams swap ends every 2 games, so a card's half alone says nothing; partners are
   always on the same half at the same time.
@@ -268,18 +270,15 @@ def stood():
     """({slot: net/back shares}, {team: its numbers}); whatever is missing has its reason in checks."""
     teams = {}
     try:
-        import team_shape   # in here on purpose: a missing or cut-short copy must not stop the match
+        import team_shape   # in here on purpose: run again by hand, a missing or cut-short copy must not stop it
         from track_players import CourtModel
         court = CourtModel(*[float(v) for v in J["court"].split(",")])
-        dirs = [p if os.path.exists(os.path.join(p, "dets.csv")) else os.path.join(job, "people", os.path.basename(p))
-                for p in P["parts"]]   # the box's path, or a copy of the job elsewhere
         piece_of = np.load(os.path.join(WHO, "piece_of.npy"))
-        # the painted lines belong to one outline: look them up by it, not by the court's name
-        lines = next((c.get("lines_y") for c in load(os.path.join(HERE, "courts.json"), {}).values()
-                      if isinstance(c, dict) and c.get("court") == J["court"]), None)
+        # the painted lines belong to one outline: looked up by it, not by the court's name
+        lines = team_shape.lines_for(J["court"])
         if not lines:   # uncorrected, court 1's net time is 5-12 points too low: send none instead
-            raise LookupError("no lines_y for this court outline in courts.json")
-        seen = team_shape.positions(dirs, piece_of, court, lines)
+            raise LookupError("no usable lines_y for this court outline in courts.json")
+        seen = team_shape.positions(team_shape.part_dirs(P["parts"], job), piece_of, court, lines)
         n = int(seen[0].max()) + 1
         tracks = {s: team_shape.track(seen, piece_of, [k for i in top[q] for k in persons[i]["pieces"]], n)
                   for s, (q, _) in slot_of.items()}
@@ -299,6 +298,9 @@ def stood():
 
 
 zone_of, team_stats = stood()
+if not P.get("lines_y"):
+    checks.append("distances, speeds and sprints are not corrected to the painted lines: check this court's "
+                  "lines_y in courts.json, then run piece_numbers.py on this job")
 out_dir = os.path.join(job, "api")
 os.makedirs(out_dir, exist_ok=True)
 

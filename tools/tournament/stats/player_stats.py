@@ -14,6 +14,8 @@ It reads the output of `track_players.py --dump-tracks` and writes one stats
 block per player plus one per team.
 
 ── BUSINESS RULES ──
+- piece_numbers.py gives player_stats() positions already corrected to the court's painted
+  lines. Run on its own (main), this file works with uncorrected ones: don't send those.
 - Metric outputs (metres, m/s) use a fixed padel court: 10 m wide, 20 m long,
   net on the 10 m line. Width is exact; depth is a net-anchored estimate (see
   below) — quote it as an estimate, not a survey.
@@ -57,6 +59,9 @@ block per player plus one per team.
 - **Sprint is displacement over a 1 s WINDOW, not instantaneous speed.** A
   single-frame speed spike is usually a detection jump; a real sprint is
   sustained ground covered, which is exactly the coach's definition.
+  The limit itself was left open. 4 m until 2026-12-17: most of those "sprints" came
+  from distances read too long, and corrected, 19 of 28 tournament players had none. With
+  3 m (Hamza, our padel pro still to confirm) each has 1 to 20.
 - **Position stats are FOLDED onto the player's own side before any zone test.**
   Testing zones against a fixed half breaks at the first changeover: on the
   19-min finals clip player D was at the far end 68% of the time, every far-end
@@ -104,6 +109,7 @@ COURT_W_M = 10.0          # padel court width, exact
 COURT_L_M = 20.0          # length, baseline to baseline
 NET_M = 10.0              # net on the midline
 ZONE_M = 3.0              # front/back band; the back one is the service line
+SPRINT_M = 3.0            # this much or more within any 1 s = a sprint (10.8 km/h)
 TEAMS = {"far": ("A", "B"), "near": ("C", "D")}
 
 
@@ -114,6 +120,14 @@ def _smooth(x, win):
     pad = win // 2
     ker = np.ones(win) / win
     return np.convolve(np.pad(x, pad, mode="edge"), ker, mode="valid")
+
+
+def steady(X, Y, fps):
+    """Positions in metres per frame (NaN = not seen), gaps bridged and jitter smoothed away."""
+    idx, have = np.arange(len(X)), np.where(~np.isnan(X))[0]
+    # ~0.3 s smoothing kills the per-frame jitter that otherwise reads as running
+    win = max(3, int(round(0.30 * fps)))
+    return tuple(_smooth(np.interp(idx, have, v[have]), win) for v in (X, Y))
 
 
 def metric_track(track, court, fps):
@@ -139,12 +153,7 @@ def metric_track(track, court, fps):
     have = np.where(~np.isnan(X))[0]
     if len(have) < 2:
         return None
-    idx = np.arange(n)
-    X = np.interp(idx, have, X[have])
-    Y = np.interp(idx, have, Y[have])
-    # ~0.3 s smoothing kills the per-frame jitter that otherwise reads as running
-    win = max(3, int(round(0.30 * fps)))
-    return _smooth(X, win), _smooth(Y, win), solid, have[0], have[-1]
+    return (*steady(X, Y, fps), solid, have[0], have[-1])
 
 
 def own_side(X, Y, fps):
@@ -186,11 +195,9 @@ def player_stats(X, Y, solid, span, fps):
     mean_speed = float(np.median(speed_s[speed_s > 0])) if (speed_s > 0).any() else 0.0
     max_speed = float(min(MAX_SPEED, np.percentile(speed_s, 99)))
 
-    # sprint = >4 m covered inside any 1 s window
     w = int(round(fps))
-    sprint_thresh = 4.0
     covered = np.convolve(step_clean, np.ones(w), mode="valid") if len(step_clean) >= w else np.array([0.0])
-    over = covered >= sprint_thresh
+    over = covered >= SPRINT_M
     sprints = int(np.sum(over[1:] & ~over[:-1])) + (1 if len(over) and over[0] else 0)
 
     # Position-based stats use CONFIRMED frames only. Off-frame excursions and

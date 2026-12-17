@@ -6,9 +6,11 @@
 //     CAM_URL_COURT1=rtsp://<login>@192.168.0.111:554/cam/realmonitor?channel=1&subtype=0
 //     CAM_URL_COURT2=rtsp://<login>@192.168.0.112:554/cam/realmonitor?channel=1&subtype=0
 //   cd ~/dropshot-tournament && pm2 start ecosystem.config.cjs
-//   Stats (ds-stats) also needs, in ~/dropshot-tournament: stats-runner.mjs, stats/ (the
-//   python steps, people-template.html, courts.json, models/yolo11s.pt and
-//   models/torch/hub/checkpoints/resnet50-11ad3fa6.pth) and stats-venv/ (python with
+//   Stats (ds-stats) also needs, in ~/dropshot-tournament: stats-runner.mjs, stats/ (all
+//   of stats/*.py, people-template.html, courts.json, models/yolo11s.pt and
+//   models/torch/hub/checkpoints/resnet50-11ad3fa6.pth; copy the .py files together: the
+//   group step needs matching copies of piece_numbers.py, team_shape.py and player_stats.py,
+//   and without them the match fails) and stats-venv/ (python with
 //   torch 2.8.0 CPU, torchvision 0.23.0, ultralytics 8.4.178, scipy 1.13.1, numpy 1.26.4;
 //   the box has no pip, so pip was put in the venv from its PyPI wheel).
 //   Look here first: cat ~/dropshot-tournament/STATUS.txt (rewritten every 10 s)

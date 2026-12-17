@@ -5,7 +5,8 @@
 Every fifth of a second we know where each player's feet are. This counts how often each
 player is up at the net and how often at the back. And for each pair of partners, in the
 moments both were seen on the same half: how far apart are they, and who is up? The app
-shows the answers as "Court zones" and "With your partner".
+shows the answers as "Court zones" and "With your partner". The step from picture to metres
+(lines_for, metres, positions) is here too, and piece_numbers.py uses it for the distances.
 
 ── BUSINESS RULES ──
 - Field names and meaning: ds-backend match-stats.dto.ts StreamerTeamStats (read 2026-12-16)
@@ -24,8 +25,9 @@ shows the answers as "Court zones" and "With your partner".
   8 Dec came out as "both at back" (81-95%). Against 23 moments of the 23 Oct 2026 final
   judged by eye, 3 m was right on 10, 6 m on 21, and 6 m with the painted-line correction
   below on 23. Half a metre either way moves "both at net" by about 5 points.
-- Distances from the net are corrected to the painted service lines (6.95 m) and the far
-  glass (10 m): courts.json lines_y. Without it Hello Padel court 1 read that line as 7.3-8.3 m at both ends
+- Positions are corrected to the painted service lines (6.95 m from the net) and the far
+  glass (10 m): courts.json lines_y. The players' distances use the same correction
+  (piece_numbers.py). Without it Hello Padel court 1 read that line as 7.3-8.3 m at both ends
   (measured 2026-12-17), so players at 5.5 m counted as "back".
 - Only moments with both partners seen on the same half count. Filling in a missing partner
   would invent a gap, and opposite halves means a change of ends or a wrong person.
@@ -39,18 +41,47 @@ shows the answers as "Court zones" and "With your partner".
   the picture rows of those lines at 10%, 50% and 90% of the court's width.
 - Don't use player_stats.py's team_stats() here: same field names, but the 3 m rule and no
   same-half check.
-- Don't let a problem here stop a match's player stats: the caller notes it and goes on.
+- Don't let a problem with the numbers here stop a match's player stats: make_payload.py notes it
+  and goes on, and lines_for() answers None, never an error. (This file itself is needed:
+  group_people.py can't start without it.)
 """
 import csv
+import json
 import os
 
 import numpy as np
+
+from track_players import CourtModel
 
 NET_M = 10.0            # net on the midline of a 20 m court
 SERVICE_M = 6.95        # the painted service line, from the net
 LINES_U = (0.1, 0.5, 0.9)   # where across the court lines_y was measured
 NET_LINE_M = 6.0        # closer to the net than this = "at the net"
 MIN_TOGETHER_S = 60.0   # less time seen together than this: no team numbers
+
+
+def lines_for(outline, path=os.path.join(os.path.dirname(os.path.abspath(__file__)), "courts.json")):
+    """The painted lines (lines_y) measured for this court outline, or None if missing or not usable."""
+    try:
+        with open(path) as fh:
+            lines = next(c["lines_y"] for c in json.load(fh).values() if isinstance(c, dict) and c.get("court") == outline)
+        court = CourtModel(*[float(v) for v in outline.split(",")])
+        # Before correction, Hello Padel's two courts read 6.3-8.3 m on the service lines and 9.1-11.6 m at the
+        # glass. Far outside that is a typing mistake (615 typed as 315) and would bend every distance. Slips
+        # of up to about 100 rows can still get through, so always draw the lines on the picture to check them.
+        for name, side, least, most in (("service_far", -1, 5.5, 9.0), ("service_near", 1, 5.5, 9.0), ("glass_far", -1, 8.5, 12.5)):
+            reads = side * (depth(court, np.array(lines[name], float)) - NET_M)
+            if reads.shape != (len(LINES_U),) or not ((reads > least) & (reads < most)).all():
+                return None
+        return lines
+    except Exception:  # noqa: BLE001  whatever is wrong with that file, the match's stats must still go out
+        return None
+
+
+def part_dirs(parts, job):
+    """Where the job's positions are: the box's own path, or <job>/people in a copy of the job elsewhere."""
+    return [p if os.path.exists(os.path.join(p, "dets.csv")) else os.path.join(job, "people", os.path.basename(p))
+            for p in parts]
 
 
 def depth(court, y):
@@ -75,10 +106,18 @@ def to_painted_line(X, Y, far, court, lines_y):
     return out
 
 
-def positions(part_dirs, piece_of, court, lines_y):
+def metres(fx, fy, court, lines_y):
+    """Feet in the picture -> metres: X across (0-10), Y along (0-20, net at 10). No lines_y = not corrected."""
+    xl, xr = court.sides(fy)
+    X = 10.0 * (fx - xl) / np.maximum(1.0, xr - xl)
+    Y = depth(court, fy)
+    return X, to_painted_line(X, Y, fy < court.y_net, court, lines_y) if lines_y else Y
+
+
+def positions(dirs, piece_of, court, lines_y):
     """Every sighting as (frame, X m, Y m, on the far half?), in the order piece_of.npy uses."""
     frame, box = [], []
-    for p in part_dirs:
+    for p in dirs:
         with open(os.path.join(p, "dets.csv")) as fh:
             for r in csv.DictReader(fh):
                 frame.append(int(r["frame"]))
@@ -87,10 +126,7 @@ def positions(part_dirs, piece_of, court, lines_y):
         raise ValueError(f"{len(frame)} sightings but {len(piece_of)} in piece_of.npy")
     frame, box = np.array(frame, int), np.array(box, float).reshape(-1, 3)
     fx, fy = (box[:, 0] + box[:, 1]) / 2, box[:, 2]
-    xl, xr = court.sides(fy)                       # same formula as group_people.py
-    X = 10.0 * (fx - xl) / np.maximum(1.0, xr - xl)
-    far = fy < court.y_net
-    return frame, X, to_painted_line(X, depth(court, fy), far, court, lines_y), far
+    return (frame, *metres(fx, fy, court, lines_y), fy < court.y_net)
 
 
 def track(sightings, piece_of, piece_ids, n):

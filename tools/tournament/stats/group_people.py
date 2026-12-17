@@ -35,9 +35,9 @@ Rule: when unsure, keep apart. A player split into two numbers costs one tap
 to merge. Two players in one number mixes their stats, and nobody can fix that
 by tapping.
 
-Writes <out_dir>/people.json (numbers, the pieces each one is made of, and each
-piece's stats in a form that adds up, so a merge on the review page just adds
-the pieces), piece_of.npy (sighting -> piece), pieces.csv and group-report.txt.
+Writes <out_dir>/people.json (numbers, the pieces each one is made of, each
+piece's stats (piece_numbers.py) in a form that adds up, so a merge on the review
+page just adds the pieces, and the painted lines they were corrected to), piece_of.npy (sighting -> piece), pieces.csv and group-report.txt.
 """
 import argparse, csv, glob, heapq, json, os, sys
 from collections import defaultdict
@@ -46,7 +46,8 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import numpy as np  # noqa: E402
 from scipy.optimize import linear_sum_assignment  # noqa: E402
 import track_players as tp  # noqa: E402
-import player_stats as ps  # noqa: E402
+import team_shape  # noqa: E402
+from piece_numbers import piece_numbers  # noqa: E402
 
 ap = argparse.ArgumentParser()
 ap.add_argument("people_dir")
@@ -93,7 +94,8 @@ print(f"{len(parts)} parts, {N} sightings", flush=True)
 if N == 0:
     sys.exit("nobody was seen on court in this whole stretch of video: nothing to group")  # clear reason, not a traceback
 
-# feet on the court, in metres (X across 0-10, Y along 0-20, net at 10)
+# feet on the court, in metres (X across 0-10, Y along 0-20, net at 10): the formula of team_shape.metres(),
+# but never corrected to the painted lines. This decides who is who, and must keep deciding the same
 fx, fy = (box[:, 0] + box[:, 2]) / 2, box[:, 3]
 xl, xr = court.mL * fy + court.bL, court.mR * fy + court.bR
 wid = np.maximum(1.0, xr - xl)
@@ -317,37 +319,12 @@ roots = sorted({find(k) for k in range(NP)})
 print(f"step 2: {joined} joins -> {len(roots)} numbers", flush=True)
 
 
-# ── stats per piece, in a form that adds up ─────────────────────────────────
-def piece_stats(p):
-    f0, f1 = frame[p[0]], frame[p[-1]]
-    n = int(f1 - f0 + 1)
-    track = [None] * n
-    for i in p:
-        track[frame[i] - f0] = {"foot": (fx[i], fy[i]), "solid": True}
-    # far end = feet above the net line in the picture (the camera looks down the court from the near end)
-    out = {"on_s": round(n / FPS, 1), "seen": len(p), "far": int((fy[p] < court.y_net).sum())}
-    m = ps.metric_track(track, court, FPS) if len(p) >= 2 else None
-    if m is None:
-        return out
-    Xm, Ym, solid, s0, s1 = m
-    st = ps.player_stats(Xm, Ym, solid, (s0, s1), FPS)
-    XF, YF = ps.own_side(Xm[s0:s1 + 1], Ym[s0:s1 + 1], FPS)
-    sol = solid[s0:s1 + 1]
-    Xs, Ys = XF[sol], YF[sol]
-    gx = np.clip(Xs.astype(int), 0, 9)                 # 1 m squares on the player's own half
-    gy = np.clip((Ys - 10).astype(int), 0, 9)
-    cells = np.bincount(gy * 10 + gx, minlength=100)
-    out.update({
-        "dist_m": st["distance_m"], "lat_m": st["lateral_distance_m"], "sprints": st["sprints"],
-        "top_ms": st["top_speed_ms"], "mean_ms": st["mean_speed_ms"],
-        "net_s": st["time_at_net_s"], "back_s": st["time_at_back_s"],
-        "n": int(sol.sum()), "sx": round(float(Xs.sum()), 1), "sy": round(float((Ys - 10).sum()), 1),
-        "left": int((Xs < 5).sum()), "cells": {str(c): int(v) for c, v in enumerate(cells) if v},
-    })
-    return out
-
-
-pstats = [piece_stats(p) for p in pieces]
+# ── stats per piece, in a form that adds up, from positions corrected to the painted lines ──
+lines_y = team_shape.lines_for(a.court)
+if not lines_y:
+    print("this court's painted lines (courts.json lines_y) are missing or not usable: distances are NOT corrected", flush=True)
+X_m, Y_m = team_shape.metres(fx, fy, court, lines_y)
+pstats = [piece_numbers(frame[p], X_m[p], Y_m[p], fy[p] < court.y_net, FPS) for p in pieces]
 
 
 def pick_pictures(members, n=8):
@@ -383,6 +360,7 @@ out = {
                                                for i in pick_pictures(q["members"])]}
                 for q in persons],
     "parts": parts,
+    "lines_y": lines_y,   # the painted lines the numbers were corrected to; null = not corrected
 }
 json.dump(out, open(os.path.join(a.out_dir, "people.json"), "w"))
 pid = {k: q["id"] for q in persons for k in q["members"]}
