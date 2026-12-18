@@ -14,7 +14,8 @@ we know.
 - All of a player's numbers come from corrected positions (Hamza, 2026-12-17). Before, Hello
   Padel court 1 showed distances 4-10% too long.
 - A sprint is 3 m or more within one second (player_stats.SPRINT_M; Hamza, 2026-12-17). Our
-  padel pro left the limit open on 2026-09-01 and still has to confirm it.
+  padel pro left the limit open on 2026-09-01 and confirmed 3 m on 2026-12-18 "for now",
+  until it is tested against a real match.
 - A court whose lines were never measured keeps its uncorrected numbers: people.json then says
   "lines_y": null and make_payload.py adds a note for us.
 

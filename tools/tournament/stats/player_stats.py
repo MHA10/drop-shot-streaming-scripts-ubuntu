@@ -61,7 +61,8 @@ block per player plus one per team.
   sustained ground covered, which is exactly the coach's definition.
   The limit itself was left open. 4 m until 2026-12-17: most of those "sprints" came
   from distances read too long, and corrected, 19 of 28 tournament players had none. With
-  3 m (Hamza, our padel pro still to confirm) each has 1 to 20.
+  3 m each has 1 to 20. Our padel pro confirmed 3 m on 2026-12-18 "for now";
+  he wants it tested against a real match before it is final.
 - **Position stats are FOLDED onto the player's own side before any zone test.**
   Testing zones against a fixed half breaks at the first changeover: on the
   19-min finals clip player D was at the far end 68% of the time, every far-end
