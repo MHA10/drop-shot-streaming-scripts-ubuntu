@@ -64,7 +64,10 @@ export class HighlightExtractorService {
     segments: SegmentRecord[],
     windowStartMs: number,
     windowEndMs: number,
-    courtId: string
+    courtId: string,
+    // A parked reel, cut after its stream has ended, can afford to wait far
+    // longer than a live one.
+    timeoutMs: number = this.extractTimeoutMs
   ): Promise<string | null> {
     if (segments.length === 0) return null;
 
@@ -135,7 +138,7 @@ export class HighlightExtractorService {
         "-c:a", "aac",
         "-b:a", "128k",
       ]);
-      await spawnToFile(command, args, dest, this.extractTimeoutMs);
+      await spawnToFile(command, args, dest, timeoutMs);
 
       // Log the ACTUAL duration alongside the requested one. Logging only the
       // request hid a real bug: the buffer's segments carry the camera
