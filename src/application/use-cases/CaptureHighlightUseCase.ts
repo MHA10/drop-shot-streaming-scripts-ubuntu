@@ -6,11 +6,15 @@ import { HighlightExtractorService } from "../../infrastructure/services/Highlig
 import { HighlightRendererService } from "../../infrastructure/services/HighlightRendererService";
 import { BallReframer } from "../../domain/services/BallReframer";
 import { ResourceSampler } from "../../infrastructure/utils/ResourceSampler";
+import { ParkedReel, ParkedReels } from "../../infrastructure/services/ParkedReels";
+import { SegmentRecord } from "../../infrastructure/services/HighlightBufferManager";
 import { Logger } from "../interfaces/Logger";
 
 export interface CaptureHighlightRequest {
   courtId: string;
   receivedAtMs: number;
+  /** Kept with parked footage so a deferred reel can still be uploaded. */
+  streamKey?: string;
 }
 
 export interface CaptureHighlightResult {
@@ -41,6 +45,11 @@ export interface CaptureHighlightResult {
  *   failure) is logged and returns quietly — a missed highlight must never
  *   throw into or disrupt the live stream or the signal source.
  *
+ * - The window's segments are PARKED (ParkedReels) before anything heavy
+ *   runs. If the reel can't be made now, typically because live streams have
+ *   the CPU, the footage survives the buffer's ~45 s retention and the reel is
+ *   made after that court's stream ends (ParkedReelWorker → processParked).
+ *
  * ── DO NOT ──
  * - Do NOT extract before the flush wait, or the trailing segment may be
  *   missing/partial and the clip will be short.
@@ -53,8 +62,39 @@ export class CaptureHighlightUseCase {
     private readonly extractor: HighlightExtractorService,
     private readonly reframer: BallReframer,
     private readonly renderer: HighlightRendererService,
-    private readonly logger: Logger
+    private readonly logger: Logger,
+    private readonly parkedReels: ParkedReels | null = null
   ) {}
+
+  /**
+   * Make the reel for footage parked earlier. Returns null on failure; the
+   * caller decides whether to keep or drop the parked footage.
+   */
+  public async processParked(
+    parked: ParkedReel,
+    extractTimeoutMs: number
+  ): Promise<CaptureHighlightResult | null> {
+    const { courtId, windowStartMs, windowEndMs } = parked.job;
+    this.logger.info("Making a parked highlight reel", {
+      courtId,
+      windowStartMs,
+      windowEndMs,
+      attempt: parked.job.attempts + 1,
+    });
+    const sampler = new ResourceSampler();
+    sampler.start();
+    try {
+      return await this.produce(
+        courtId,
+        this.parkedReels!.segmentsOf(parked),
+        windowStartMs,
+        windowEndMs,
+        extractTimeoutMs
+      );
+    } finally {
+      this.logger.info("Highlight resource usage", { courtId, parked: true, ...sampler.stop() });
+    }
+  }
 
   public async execute(
     request: CaptureHighlightRequest
@@ -122,15 +162,54 @@ export class CaptureHighlightUseCase {
       return null;
     }
 
+    // Keep the footage first, so a failure below costs time, not the reel.
+    const parked =
+      this.parkedReels?.park(
+        request.courtId,
+        request.streamKey,
+        segments,
+        windowStartMs,
+        windowEndMs
+      ) ?? null;
+
+    const result = await this.produce(
+      request.courtId,
+      parked ? this.parkedReels!.segmentsOf(parked) : segments,
+      windowStartMs,
+      windowEndMs
+    );
+    if (parked) {
+      if (result) {
+        this.parkedReels!.remove(parked);
+      } else {
+        this.logger.info(
+          "Highlight footage kept; the reel will be made after this court's stream ends",
+          { courtId: request.courtId, parkedDir: parked.dir }
+        );
+      }
+    }
+    return result;
+  }
+
+  /** Extract → reframe → brand. Null if no clip could be cut. */
+  private async produce(
+    courtId: string,
+    segments: SegmentRecord[],
+    windowStartMs: number,
+    windowEndMs: number,
+    extractTimeoutMs?: number
+  ): Promise<CaptureHighlightResult | null> {
+    const request = { courtId };
     const rawClipPath = await this.extractor.extractWindow(
       segments,
       windowStartMs,
       windowEndMs,
-      request.courtId
+      courtId,
+      extractTimeoutMs
     );
     if (!rawClipPath) {
       this.logger.warn("Highlight capture failed: extraction produced no clip", {
-        courtId: request.courtId,
+        courtId,
       });
       return null;
     }

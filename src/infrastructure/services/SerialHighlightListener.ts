@@ -278,8 +278,13 @@ export class SerialHighlightListener
 
   // Debug/test: when a trigger file path is configured, fire a highlight
   // whenever that file appears (then remove it). Lets staging exercise the
-  // capture pipeline via `touch <file>` without the ESP32 button. No-op unless
+  // capture pipeline without pressing the ESP32 button. No-op unless
   // HIGHLIGHT_TRIGGER_FILE is set.
+  //
+  // `touch <file>` is one press with no court (the first running court gets
+  // it). To press specific buttons, write one court ID per line, as the button
+  // would send it: each line is a separate press and goes through the button
+  // map like a real one. `printf 'id1\nid2\n' > <file>`
   private startTriggerFileWatch(): void {
     if (!this.triggerFile) return;
     this.logger.info("Highlight manual trigger file watch enabled", {
@@ -288,9 +293,18 @@ export class SerialHighlightListener
     this.triggerTimer = setInterval(() => {
       try {
         if (!fs.existsSync(this.triggerFile)) return;
+        const courtIds = triggerFileCourtIds(fs.readFileSync(this.triggerFile, "utf8"));
         fs.unlinkSync(this.triggerFile);
-        this.logger.info("Highlight signal received (manual trigger file)");
-        this.emit("highlight", { receivedAtMs: Date.now() } as HighlightSignal);
+        const receivedAtMs = Date.now();
+        if (courtIds.length === 0) {
+          this.logger.info("Highlight signal received (manual trigger file)");
+          this.emit("highlight", { receivedAtMs } as HighlightSignal);
+          return;
+        }
+        for (const courtId of courtIds) {
+          this.logger.info("Highlight signal received (manual trigger file)", { courtId });
+          this.emit("highlight", { receivedAtMs, courtId } as HighlightSignal);
+        }
       } catch {
         /* transient fs error; retry next tick */
       }
@@ -797,4 +811,12 @@ export class SerialHighlightListener
       void this.openPort();
     }, delay);
   }
+}
+
+/** Court IDs in a manual trigger file: one per line, blanks and `#` comments skipped. */
+export function triggerFileCourtIds(content: string): string[] {
+  return content
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line !== "" && !line.startsWith("#"));
 }

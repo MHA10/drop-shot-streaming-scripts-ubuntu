@@ -32,6 +32,12 @@ export interface AppConfig {
     // RTMP ingest base the live output pushes to. Defaults to YouTube; override
     // (YOUTUBE_RTMP_BASE) to point at a local sink for end-to-end local testing.
     youtubeRtmpBase: string;
+    // Hardware video encoding (Intel Quick Sync via VAAPI). "auto" (default)
+    // uses it when a startup test encode on `hwDevice` succeeds and falls back
+    // to libx264 otherwise; "off" always uses libx264. See
+    // infrastructure/utils/videoEncoding.ts.
+    hwAccel: "auto" | "off";
+    hwDevice: string;
   };
   ads: {
     defaultDurationSec: number;
@@ -206,6 +212,11 @@ export class Config {
         maxRetries: parseInt(this.getEnvVar("SSE_MAX_RETRIES", "10")),
       },
       stream: {
+        hwAccel:
+          this.getEnvVar("VIDEO_HW_ACCEL", "auto").trim().toLowerCase() === "off"
+            ? "off"
+            : "auto",
+        hwDevice: this.getEnvVar("VIDEO_HW_DEVICE", "/dev/dri/renderD128"),
         persistentStateDir: this.getEnvVar(
           "PERSISTENT_STATE_DIR",
           "/var/tmp/stream_registry"
