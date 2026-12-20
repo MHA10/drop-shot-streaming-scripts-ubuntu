@@ -3,6 +3,7 @@ import { spawn } from "child_process";
 import { Logger } from "../../application/interfaces/Logger";
 import { spawnToFile } from "../utils/spawnToFile";
 import { withLowPriority } from "../utils/lowPriority";
+import { HW_UPLOAD_FILTER, VideoEncoding } from "../utils/videoEncoding";
 
 /**
  * Overlays the DropShot + client logos onto a highlight clip, producing the
@@ -92,7 +93,9 @@ export class HighlightRendererService {
     // be as long and as tall as DropShot's, never more. Both are env-tunable
     // per venue, for artwork that reads too faintly or too heavily at these.
     private readonly clientLogoScale: number = 1,
-    private readonly clientLogoOpacity: number = 0.85
+    private readonly clientLogoOpacity: number = 0.85,
+    // Hardware/software encoder choice; software-only when not given.
+    private readonly encoding: VideoEncoding = new VideoEncoding("off", "", logger)
   ) {}
 
   /**
@@ -123,7 +126,8 @@ export class HighlightRendererService {
         ? await this.probeDimensions(this.dsLogoPath)
         : null;
 
-      const args = this.buildRenderArgs(sourceClip, width, height, dsLogoSize);
+      const hw = this.encoding.useHardware();
+      const args = this.buildRenderArgs(sourceClip, width, height, dsLogoSize, hw);
       if (!args) {
         this.logger.warn("Highlight render skipped: no logo files present", {
           courtId,
@@ -135,7 +139,23 @@ export class HighlightRendererService {
 
       // Low CPU priority so logo compositing can't starve the live ffmpeg.
       const lp = withLowPriority("ffmpeg", args);
-      await spawnToFile(lp.command, lp.args, outPath, this.renderTimeoutMs);
+      try {
+        await spawnToFile(lp.command, lp.args, outPath, this.renderTimeoutMs);
+      } catch (error) {
+        // Hardware failed for a reason other than running out of time: render
+        // once more on libx264 rather than ship an unbranded reel.
+        const message = error instanceof Error ? error.message : String(error);
+        if (!hw || /timed out/.test(message)) throw error;
+        this.logger.warn("Hardware encode of highlight reel failed; retrying on software", {
+          courtId,
+          error: message.slice(-300),
+        });
+        const sw = withLowPriority(
+          "ffmpeg",
+          this.buildRenderArgs(sourceClip, width, height, dsLogoSize, false)!
+        );
+        await spawnToFile(sw.command, sw.args, outPath, this.renderTimeoutMs);
+      }
       this.logger.info("Highlight reel rendered", {
         courtId,
         outPath,
@@ -165,7 +185,10 @@ export class HighlightRendererService {
     sourceClip: string,
     width: number,
     height: number,
-    dsLogoSize?: Size | null
+    dsLogoSize?: Size | null,
+    // Encode on the GPU: logos are still composited on the CPU, then the
+    // finished frame is uploaded for h264_vaapi.
+    hw: boolean = false
   ): string[] | null {
     // Logo bounding box relative to canvas so it reads well at any aspect.
     // A portrait (reel) canvas is narrow, so the 16:9 fraction renders the
@@ -242,7 +265,7 @@ export class HighlightRendererService {
     }
     if (logos.length === 0) return null;
 
-    const args: string[] = ["-y", "-i", sourceClip];
+    const args: string[] = [...this.encoding.deviceArgs(hw), "-y", "-i", sourceClip];
     logos.forEach((l) => args.push("-i", l.file));
 
     const steps: string[] = [];
@@ -263,23 +286,24 @@ export class HighlightRendererService {
       steps.push(`[${cur}][logo${i}] overlay=${l.pos} [${next}];`);
       cur = next;
     });
+    if (hw) steps.push(`[vout] ${HW_UPLOAD_FILTER} [vhw];`);
     // Drop the trailing ';' on the final step.
     const filter = steps.join(" ").replace(/;\s*$/, "");
 
     args.push(
       "-filter_complex", filter,
-      "-map", "[vout]",
+      "-map", hw ? "[vhw]" : "[vout]",
       // Carry the court audio into the finished reel. Optional map: a
       // silent-camera box, or a clip cut from a pre-audio buffer, has no
       // audio stream and must still render rather than fail. Stream-copied
       // because it is already AAC from the extractor — no second encode.
       "-map", "0:a?",
-      "-c:v", "libx264",
-      "-preset", "veryfast",
+      ...this.encoding.codecArgs("clip", hw),
       "-c:a", "copy",
-      // Web/social-safe output: broadly-compatible pixel format and a moved
-      // moov atom so the reel starts playing before it's fully downloaded.
-      "-pix_fmt", "yuv420p",
+      // Web/social-safe output: broadly-compatible pixel format (on hardware
+      // the nv12 upload already gives 4:2:0) and a moved moov atom so the reel
+      // starts playing before it's fully downloaded.
+      ...(hw ? [] : ["-pix_fmt", "yuv420p"]),
       "-movflags", "+faststart"
     );
 

@@ -6,6 +6,7 @@ import { SegmentRecord } from "./HighlightBufferManager";
 import { ensureDirSync, safeSegment } from "../utils/paths";
 import { spawnToFile } from "../utils/spawnToFile";
 import { withLowPriority } from "../utils/lowPriority";
+import { HW_UPLOAD_FILTER, VideoEncoding } from "../utils/videoEncoding";
 
 /**
  * Cuts a highlight clip out of the rolling buffer's segment files.
@@ -53,7 +54,9 @@ export class HighlightExtractorService {
 
   constructor(
     private readonly outputDir: string,
-    private readonly logger: Logger
+    private readonly logger: Logger,
+    // Hardware/software encoder choice; software-only when not given.
+    private readonly encoding: VideoEncoding = new VideoEncoding("off", "", logger)
   ) {}
 
   /**
@@ -64,7 +67,10 @@ export class HighlightExtractorService {
     segments: SegmentRecord[],
     windowStartMs: number,
     windowEndMs: number,
-    courtId: string
+    courtId: string,
+    // A parked reel, cut after its stream has ended, can afford to wait far
+    // longer than a live one.
+    timeoutMs: number = this.extractTimeoutMs
   ): Promise<string | null> {
     if (segments.length === 0) return null;
 
@@ -115,27 +121,31 @@ export class HighlightExtractorService {
       }
 
       // Low CPU priority so this re-encode can't starve the live ffmpeg.
-      const { command, args } = withLowPriority("ffmpeg", [
-        "-y",
-        "-f", "concat",
-        "-safe", "0",
-        "-i", listPath,
-        // output-side seek/duration → frame-accurate cut of the window
-        "-ss", String(offsetSec),
-        "-t", String(durationSec),
-        // Carry the buffer's audio through the cut. The "?" makes the audio
-        // map OPTIONAL, which is load-bearing in two cases: a camera with no
-        // audio (the buffer is written -an), and segments recorded before
-        // buffer audio existed. Without it ffmpeg fails outright on a
-        // video-only buffer and the highlight is lost.
-        "-map", "0:v:0",
-        "-map", "0:a?",
-        "-c:v", "libx264",
-        "-preset", "veryfast",
-        "-c:a", "aac",
-        "-b:a", "128k",
-      ]);
-      await spawnToFile(command, args, dest, this.extractTimeoutMs);
+      const run = async (hw: boolean): Promise<void> => {
+        const { command, args } = withLowPriority("ffmpeg", [
+          ...this.encoding.deviceArgs(hw),
+          "-y",
+          "-f", "concat",
+          "-safe", "0",
+          "-i", listPath,
+          // output-side seek/duration → frame-accurate cut of the window
+          "-ss", String(offsetSec),
+          "-t", String(durationSec),
+          // Carry the buffer's audio through the cut. The "?" makes the audio
+          // map OPTIONAL, which is load-bearing in two cases: a camera with no
+          // audio (the buffer is written -an), and segments recorded before
+          // buffer audio existed. Without it ffmpeg fails outright on a
+          // video-only buffer and the highlight is lost.
+          "-map", "0:v:0",
+          "-map", "0:a?",
+          ...(hw ? ["-vf", HW_UPLOAD_FILTER] : []),
+          ...this.encoding.codecArgs("clip", hw),
+          "-c:a", "aac",
+          "-b:a", "128k",
+        ]);
+        await spawnToFile(command, args, dest, timeoutMs);
+      };
+      await this.encodeWithFallback(run, courtId);
 
       // Log the ACTUAL duration alongside the requested one. Logging only the
       // request hid a real bug: the buffer's segments carry the camera
@@ -180,6 +190,30 @@ export class HighlightExtractorService {
       // Drop our hardlinks. For segments the sweeper already unlinked, this is
       // the last reference and the disk space is reclaimed here.
       fs.rm(pinDir, { recursive: true, force: true }, () => {});
+    }
+  }
+
+  /**
+   * Run the encode on the hardware when it's available; if that fails for any
+   * reason other than a timeout, run it once more on libx264. A timeout is not
+   * retried: it means the box is out of CPU, and a second attempt would only
+   * take longer.
+   */
+  private async encodeWithFallback(
+    run: (hw: boolean) => Promise<void>,
+    courtId: string
+  ): Promise<void> {
+    const hw = this.encoding.useHardware();
+    try {
+      await run(hw);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      if (!hw || /timed out/.test(message)) throw error;
+      this.logger.warn("Hardware encode of highlight clip failed; retrying on software", {
+        courtId,
+        error: message.slice(-300),
+      });
+      await run(false);
     }
   }
 
