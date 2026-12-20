@@ -18,6 +18,10 @@ import { Logger } from "../../application/interfaces/Logger";
  *   VIDEO_HW_DEVICE. Pass → hardware; fail → libx264 exactly as before. A box
  *   with no Intel graphics, no driver or no permission is unaffected.
  * - VIDEO_HW_ACCEL=off: always libx264.
+ * - The test encode uses the live stream's bitrate settings. On Skylake
+ *   (HD 530) that needs the intel-media-va-driver-non-free package: the free
+ *   driver only does constant-quality encoding, so the test fails there and
+ *   the box stays on libx264.
  * - Encode on the hardware; DECODE is only *offered* to it (`-hwaccel vaapi`
  *   without forcing hardware frames). ffmpeg falls back to software decoding by
  *   itself when the camera can't be decoded in hardware, e.g. Hello Padel's
@@ -36,6 +40,9 @@ export const HW_UPLOAD_FILTER = "format=nv12,hwupload";
 /** stderr that means the HARDWARE failed, not the camera or the network. */
 const HW_ERROR =
   /vaapi|hwupload|hw_frames|hwframe|hardware device|Failed to (?:create|initialise|initialize|map|upload|sync)|VA error|libva|\/dev\/dri/i;
+
+/** Live rate control; also what the startup test encode must prove works. */
+const LIVE_HW_RATE_ARGS = ["-b:v", "4500k", "-maxrate", "5000k", "-bufsize", "10000k"];
 
 /** How many hardware-caused exits a court gets before it drops to libx264. */
 const HW_FAILURES_BEFORE_FALLBACK = 2;
@@ -117,7 +124,7 @@ export class VideoEncoding {
     if (hw) {
       switch (profile) {
         case "live":
-          return ["-c:v", "h264_vaapi", "-b:v", "4500k", "-maxrate", "5000k", "-bufsize", "10000k"];
+          return ["-c:v", "h264_vaapi", ...LIVE_HW_RATE_ARGS];
         case "buffer":
           return ["-c:v", "h264_vaapi", "-b:v", "800k"];
         case "clip":
@@ -180,6 +187,12 @@ export function probeVaapiEncode(device: string): Promise<{ ok: boolean; detail?
       "-filter_hw_device", "va",
       "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=25:duration=1",
       "-vf", HW_UPLOAD_FILTER,
+      // The LIVE stream's rate control, not the encoder's default. Ubuntu's
+      // free Intel driver encodes on Skylake (HD 530) in constant-quality
+      // (CQP) mode only: a bare h264_vaapi test passes there, and then every
+      // live stream fails with "Driver does not support any RC mode". Bitrate
+      // control needs intel-media-va-driver-non-free (Padel One, 21 Dec 2026).
+      ...LIVE_HW_RATE_ARGS,
       "-c:v", "h264_vaapi",
       "-f", "null", "-",
     ], { stdio: ["ignore", "ignore", "pipe"] });
