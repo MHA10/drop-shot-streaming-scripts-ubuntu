@@ -1,5 +1,6 @@
 import * as dotenv from "dotenv";
 import { parseCourtRoiMap } from "../utils/courtRoi";
+import { parseButtonCourtMap } from "../utils/buttonCourtMap";
 
 // Load environment variables
 dotenv.config();
@@ -84,6 +85,9 @@ export interface AppConfig {
     // Clicks on one court closer together than this are one push (button
     // contact bounce) and only the first counts. See HighlightPressScheduler.
     pressDedupeSec: number;
+    // Buttons mounted on the wrong court: {"<id the button sends>": "<court it
+    // is mounted on>"}. Button presses only. See utils/buttonCourtMap.ts.
+    buttonCourtMap: Record<string, string>;
     bufferRetentionSec: number;
     outputDir: string;
     serialPortPath: string;
@@ -274,6 +278,9 @@ export class Config {
         pressDedupeSec: Math.max(
           0,
           this.parseIntEnv("HIGHLIGHT_PRESS_DEDUPE_SEC", 3)
+        ),
+        buttonCourtMap: parseButtonCourtMap(
+          this.getEnvVar("HIGHLIGHT_BUTTON_COURT_MAP", "")
         ),
         // Default = full window (pre + post + lag) + 10s safety pad. Overridable,
         // but must stay ≥ the window or extraction can lose the leading edge.

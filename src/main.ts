@@ -25,6 +25,7 @@ import { NullBallReframer } from "./infrastructure/services/NullBallReframer";
 import { PythonBallReframer } from "./infrastructure/services/PythonBallReframer";
 import { YouTubeUploadService } from "./infrastructure/services/YouTubeUploadService";
 import { PendingReelUploads } from "./infrastructure/services/PendingReelUploads";
+import { resolveButtonCourt } from "./infrastructure/utils/buttonCourtMap";
 import {
   HighlightPressScheduler,
   ReelReason,
@@ -383,7 +384,20 @@ class Application {
         //
         // Routing happens BEFORE the scheduler, so a neighbouring court's press
         // never uses up this court's 30s period.
-        this.highlightSignalSource.onHighlight(async ({ receivedAtMs, courtId }) => {
+        //
+        // A button mounted on the wrong court is corrected first
+        // (HIGHLIGHT_BUTTON_COURT_MAP), so routing and everything after it only
+        // ever see the court the press really came from.
+        this.highlightSignalSource.onHighlight(async ({ receivedAtMs, courtId: sentCourtId }) => {
+          const courtId = sentCourtId
+            ? resolveButtonCourt(highlightConfig.buttonCourtMap, sentCourtId)
+            : undefined;
+          if (courtId !== sentCourtId) {
+            this.logger.info("Highlight press remapped to the court its button is mounted on", {
+              sentCourtId,
+              courtId,
+            });
+          }
           try {
             const running = await streamRepository.findRunning();
             if (running.length === 0) {
