@@ -25,6 +25,10 @@ import { NullBallReframer } from "./infrastructure/services/NullBallReframer";
 import { PythonBallReframer } from "./infrastructure/services/PythonBallReframer";
 import { YouTubeUploadService } from "./infrastructure/services/YouTubeUploadService";
 import { PendingReelUploads } from "./infrastructure/services/PendingReelUploads";
+import {
+  HighlightPressScheduler,
+  ReelReason,
+} from "./application/services/HighlightPressScheduler";
 import { CaptureHighlightUseCase } from "./application/use-cases/CaptureHighlightUseCase";
 import { redactSecrets } from "./infrastructure/utils/redact";
 
@@ -267,39 +271,30 @@ class Application {
             )
           : null;
         pendingReelUploads?.start();
-        // Route a highlight to the court the press actually came from.
-        //
-        // COURT FILTERING IS LOAD-BEARING, not a nicety: every unit ships with
-        // the same mesh credentials, so at a venue with two courts in WiFi
-        // range this box's ESP32 relays the neighbouring court's button presses
-        // verbatim. Taking `running[0]` unconditionally would cut a clip from
-        // the wrong court's stream with nothing in the logs to explain it.
-        // A signal with no courtId is a debug trigger (force/trigger-file) and
-        // falls back to the single running stream.
-        this.highlightSignalSource.onHighlight(async ({ receivedAtMs, courtId }) => {
+        // Makes one reel: the window ending at `pressAtMs`, then the upload.
+        // Called by the press scheduler, either for a click or for a chained
+        // follow-up reel. The court is looked up again here because a booked
+        // follow-up runs ~30s after the click, and the stream may have stopped.
+        const makeReel = async (courtId: string, pressAtMs: number, reason: ReelReason) => {
           try {
             const running = await streamRepository.findRunning();
-            if (running.length === 0) {
-              this.logger.warn("Highlight signal ignored: no running stream", {
+            const court = running.find((s) => s.courtId === courtId);
+            if (!court) {
+              this.logger.warn("Highlight reel skipped: court is no longer streaming", {
                 courtId,
+                reason,
               });
               return;
             }
-            const court = courtId
-              ? running.find((s) => s.courtId === courtId)
-              : running[0];
-            if (!court) {
-              // Almost always a neighbouring court's press bleeding over the
-              // shared mesh — expected at multi-court venues, not an error.
-              this.logger.info(
-                "Highlight signal ignored: press is for another court",
-                { pressCourtId: courtId, running: running.map((s) => s.courtId) }
-              );
-              return;
+            if (reason === "chained") {
+              this.logger.info("Highlight follow-up reel starting", {
+                courtId,
+                pressAtMs,
+              });
             }
             const result = await captureHighlightUseCase.execute({
               courtId: court.courtId,
-              receivedAtMs,
+              receivedAtMs: pressAtMs,
             });
             // Upload is a best-effort, additive step: it runs only on a
             // successful capture and its failure never affects the on-disk reel
@@ -356,6 +351,60 @@ class Application {
                   : "STREAMING_API_KEY is not set",
               });
             }
+          } catch (error) {
+            this.logger.error("Highlight capture handler failed", {
+              courtId,
+              error: error instanceof Error ? error.message : String(error),
+            });
+          }
+        };
+
+        // Which clicks become reels: one reel per click, at most one booked
+        // follow-up reel per 30s, bounces dropped. See HighlightPressScheduler.
+        const pressScheduler = new HighlightPressScheduler({
+          reelSpanMs:
+            (highlightConfig.preRollSec + highlightConfig.postRollSec) * 1000,
+          dedupeMs: highlightConfig.pressDedupeSec * 1000,
+          makeReel: (courtId, pressAtMs, reason) => {
+            void makeReel(courtId, pressAtMs, reason);
+          },
+          logger: this.logger,
+        });
+
+        // Route a highlight to the court the press actually came from.
+        //
+        // COURT FILTERING IS LOAD-BEARING, not a nicety: every unit ships with
+        // the same mesh credentials, so at a venue with two courts in WiFi
+        // range this box's ESP32 relays the neighbouring court's button presses
+        // verbatim. Taking `running[0]` unconditionally would cut a clip from
+        // the wrong court's stream with nothing in the logs to explain it.
+        // A signal with no courtId is a debug trigger (force/trigger-file) and
+        // falls back to the single running stream.
+        //
+        // Routing happens BEFORE the scheduler, so a neighbouring court's press
+        // never uses up this court's 30s period.
+        this.highlightSignalSource.onHighlight(async ({ receivedAtMs, courtId }) => {
+          try {
+            const running = await streamRepository.findRunning();
+            if (running.length === 0) {
+              this.logger.warn("Highlight signal ignored: no running stream", {
+                courtId,
+              });
+              return;
+            }
+            const court = courtId
+              ? running.find((s) => s.courtId === courtId)
+              : running[0];
+            if (!court) {
+              // Almost always a neighbouring court's press bleeding over the
+              // shared mesh — expected at multi-court venues, not an error.
+              this.logger.info(
+                "Highlight signal ignored: press is for another court",
+                { pressCourtId: courtId, running: running.map((s) => s.courtId) }
+              );
+              return;
+            }
+            pressScheduler.press(court.courtId, receivedAtMs);
           } catch (error) {
             this.logger.error("Highlight capture handler failed", {
               error: error instanceof Error ? error.message : String(error),

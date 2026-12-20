@@ -18,9 +18,10 @@ import { Logger } from "../../application/interfaces/Logger";
  *   the video's PRIVACY off the stream_records row matching that key, scoped to
  *   the court. A wrong/absent key → the backend 404s (never a public default).
  * - `isShort` is only claimed when the reel's real dimensions (probed here with
- *   ffprobe) resolve to 9:16 or 1:1 — the only ratios the backend accepts for a
- *   Short. Any other ratio (e.g. our 4:5 default) is uploaded as a regular
- *   video, which has no ratio constraint. This avoids a guaranteed rejection.
+ *   ffprobe) resolve to 9:16, 4:5 (our default) or 1:1 — the ratios the backend
+ *   accepts for a Short (4:5 since ds-backend #111). Any other ratio (e.g. a
+ *   16:9 full-frame reel) is uploaded as a regular video, which has no ratio
+ *   constraint. This avoids a guaranteed rejection.
  * - Chunks are 5 MB (a multiple of 262144, as Google's resumable protocol
  *   requires for every chunk except the last). On a 308 we trust Google's
  *   `Range` header for how much it actually kept, over our own counter.
@@ -87,18 +88,20 @@ export class YouTubeUploadService {
     const dims = await this.probeDimensions(req.filePath);
     const durationSeconds = await this.probeDurationSec(req.filePath);
 
-    // Only claim isShort when the reel truly is Short-legal (9:16 or 1:1) AND
+    // Only claim isShort when the reel truly is Short-legal (9:16, 4:5 or 1:1) AND
     // within the 60s cap; otherwise upload as a normal video.
     const shortLegal =
       !!dims &&
       !!durationSeconds &&
       durationSeconds >= 1 &&
       durationSeconds <= 60 &&
-      (this.isRatio(dims, 9, 16) || this.isRatio(dims, 1, 1));
+      (this.isRatio(dims, 9, 16) ||
+        this.isRatio(dims, 4, 5) ||
+        this.isRatio(dims, 1, 1));
     const isShort = (req.preferShort ?? false) && shortLegal;
     if ((req.preferShort ?? false) && !shortLegal) {
       this.logger.info(
-        "Reel not Short-legal (need 9:16 or 1:1, ≤60s); uploading as regular video",
+        "Reel not Short-legal (need 9:16, 4:5 or 1:1, ≤60s); uploading as regular video",
         { courtId: req.courtId, dims, durationSeconds }
       );
     }

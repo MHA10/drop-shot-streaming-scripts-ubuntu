@@ -81,6 +81,9 @@ export interface AppConfig {
     preRollSec: number;
     postRollSec: number;
     lagMarginSec: number;
+    // Clicks on one court closer together than this are one push (button
+    // contact bounce) and only the first counts. See HighlightPressScheduler.
+    pressDedupeSec: number;
     bufferRetentionSec: number;
     outputDir: string;
     serialPortPath: string;
@@ -94,8 +97,8 @@ export interface AppConfig {
     // is unvalidated without real padel footage, so by default the reel is the
     // full-frame clip with logos. When enabled it runs a Python/OpenCV pass
     // (requires python3 + opencv-python on the box) and falls back to full
-    // frame on any failure. reelAspect is the target crop aspect: "9:16"
-    // (default — required for YouTube Shorts) / "4:5" / "16:9" (full frame).
+    // frame on any failure. reelAspect is the target crop aspect: "4:5"
+    // (default, uploaded as a Short) / "9:16" / "16:9" (full frame).
     ballTracking: {
       enabled: boolean;
       // Court boundary: the tracker ignores anyone whose feet are outside this
@@ -268,6 +271,10 @@ export class Config {
         preRollSec: hlPreRollSec,
         postRollSec: hlPostRollSec,
         lagMarginSec: hlLagMarginSec,
+        pressDedupeSec: Math.max(
+          0,
+          this.parseIntEnv("HIGHLIGHT_PRESS_DEDUPE_SEC", 3)
+        ),
         // Default = full window (pre + post + lag) + 10s safety pad. Overridable,
         // but must stay ≥ the window or extraction can lose the leading edge.
         bufferRetentionSec: this.parseIntEnv(
@@ -289,12 +296,13 @@ export class Config {
             this.getEnvVar("HIGHLIGHT_COURT_ROI_BY_COURT", "")
           ),
         },
-        // 9:16 — full-screen vertical. This is the ratio YouTube requires to
-        // classify an upload as a SHORT (the backend accepts 9:16 or 1:1), and
-        // it is what Reels/TikTok expect too. Overridable per box: "4:5" crops
-        // less aggressively for feed posts, "16:9" keeps the full landscape
+        // 4:5 — the default since 2026-12-20 (Hassan's call). It crops a
+        // 16:9 frame far less than 9:16, so more of the court stays in the
+        // reel, and YouTube still shows it as a Short (vertical, ≤60s); the
+        // backend accepts 9:16, 4:5 and 1:1 for isShort. Overridable per box:
+        // "9:16" is full-screen vertical, "16:9" keeps the full landscape
         // frame (and then skips the reframe entirely — nothing to crop).
-        reelAspect: this.getEnvVar("HIGHLIGHT_REEL_ASPECT", "9:16"),
+        reelAspect: this.getEnvVar("HIGHLIGHT_REEL_ASPECT", "4:5"),
         // Deliberately secondary to the DropShot mark: a bit over half its
         // size, and translucent. Raise these only if a venue's artwork is too
         // faint to read at these values.
