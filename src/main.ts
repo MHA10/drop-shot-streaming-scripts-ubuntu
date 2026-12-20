@@ -30,8 +30,17 @@ import {
   HighlightPressScheduler,
   ReelReason,
 } from "./application/services/HighlightPressScheduler";
-import { CaptureHighlightUseCase } from "./application/use-cases/CaptureHighlightUseCase";
+import {
+  CaptureHighlightResult,
+  CaptureHighlightUseCase,
+} from "./application/use-cases/CaptureHighlightUseCase";
+import { ParkedReels } from "./infrastructure/services/ParkedReels";
+import { ParkedReelWorker } from "./application/services/ParkedReelWorker";
 import { redactSecrets } from "./infrastructure/utils/redact";
+
+// A parked reel is cut after its stream has ended, so nothing is waiting on it
+// live; give its extraction far longer than the live 2-minute limit.
+const PARKED_EXTRACT_TIMEOUT_MS = 15 * 60_000;
 
 class Application {
   private streamManager?: StreamManagerService;
@@ -238,12 +247,15 @@ class Application {
           highlightConfig.clientLogoScale,
           highlightConfig.clientLogoOpacity
         );
+        // Footage for presses whose reel can't be made live waits here.
+        const parkedReels = new ParkedReels(highlightConfig.outputDir, this.logger);
         const captureHighlightUseCase = new CaptureHighlightUseCase(
           this.highlightBufferRegistry,
           highlightExtractor,
           ballReframer,
           highlightRenderer,
-          this.logger
+          this.logger,
+          parkedReels
         );
         // Optional YouTube upload of the finished reel. Only built when enabled
         // AND a streaming key is configured; otherwise reels stay on disk only.
@@ -273,6 +285,70 @@ class Application {
           : null;
         pendingReelUploads?.start();
         // Makes one reel: the window ending at `pressAtMs`, then the upload.
+        // Hands a finished reel to the uploader (or says why it won't).
+        // Shared by live reels and parked reels made after their stream ended.
+        const deliverReel = async (
+          courtId: string,
+          streamKey: string,
+          result: CaptureHighlightResult
+        ): Promise<void> => {
+          // Upload is a best-effort, additive step: it runs only on a
+          // successful capture and its failure never affects the on-disk reel
+          // (the uploader is fully fail-soft). streamKey is required by the
+          // backend to resolve the video's privacy.
+          if (highlightUploader) {
+            const uploadRequest = {
+              filePath: result.finalPath,
+              courtId: courtId,
+              streamKey: streamKey,
+              title: `DropShot highlight — ${courtId}`,
+              preferShort: true,
+            };
+            // Queue BEFORE attempting, not after failing. If the process
+            // dies mid-transfer there is otherwise a finished reel on disk
+            // with nothing recording that it still owes an upload.
+            pendingReelUploads?.enqueue(uploadRequest);
+            const videoId = await highlightUploader.upload(uploadRequest);
+            // Only a real videoId clears the queue. A failure leaves the
+            // entry in place and the retry loop takes it from here, for as
+            // long as it takes.
+            if (videoId) pendingReelUploads?.resolve(uploadRequest.filePath);
+            // Reclaim the disk once YouTube has CONFIRMED the video. Gated on
+            // a real videoId, never on "we tried": a failed upload keeps the
+            // file so the reel still exists somewhere. Unlink failure is
+            // logged and ignored — it must not fail the capture.
+            if (videoId && highlightConfig.deleteAfterUpload) {
+              fs.unlink(result.finalPath, (err) => {
+                if (err) {
+                  this.logger.warn("Could not delete reel after upload", {
+                    courtId: courtId,
+                    filePath: result.finalPath,
+                    error: err.message,
+                  });
+                } else {
+                  this.logger.info("Local reel deleted after upload", {
+                    courtId: courtId,
+                    filePath: result.finalPath,
+                    videoId,
+                  });
+                }
+              });
+            }
+          } else {
+            // Say WHY there was no upload. Without this the capture simply
+            // ends and a disabled uploader is indistinguishable from a broken
+            // one — you cannot tell from the logs that anything was meant to
+            // happen at all.
+            this.logger.info("Reel upload skipped (not configured)", {
+              courtId: courtId,
+              finalPath: result.finalPath,
+              reason: !highlightConfig.uploadEnabled
+                ? "HIGHLIGHT_UPLOAD_ENABLED is not true"
+                : "STREAMING_API_KEY is not set",
+            });
+          }
+        };
+
         // Called by the press scheduler, either for a click or for a chained
         // follow-up reel. The court is looked up again here because a booked
         // follow-up runs ~30s after the click, and the stream may have stopped.
@@ -296,62 +372,9 @@ class Application {
             const result = await captureHighlightUseCase.execute({
               courtId: court.courtId,
               receivedAtMs: pressAtMs,
+              streamKey: court.streamKey,
             });
-            // Upload is a best-effort, additive step: it runs only on a
-            // successful capture and its failure never affects the on-disk reel
-            // (the uploader is fully fail-soft). streamKey is required by the
-            // backend to resolve the video's privacy.
-            if (result && highlightUploader) {
-              const uploadRequest = {
-                filePath: result.finalPath,
-                courtId: court.courtId,
-                streamKey: court.streamKey,
-                title: `DropShot highlight — ${court.courtId}`,
-                preferShort: true,
-              };
-              // Queue BEFORE attempting, not after failing. If the process
-              // dies mid-transfer there is otherwise a finished reel on disk
-              // with nothing recording that it still owes an upload.
-              pendingReelUploads?.enqueue(uploadRequest);
-              const videoId = await highlightUploader.upload(uploadRequest);
-              // Only a real videoId clears the queue. A failure leaves the
-              // entry in place and the retry loop takes it from here, for as
-              // long as it takes.
-              if (videoId) pendingReelUploads?.resolve(uploadRequest.filePath);
-              // Reclaim the disk once YouTube has CONFIRMED the video. Gated on
-              // a real videoId, never on "we tried": a failed upload keeps the
-              // file so the reel still exists somewhere. Unlink failure is
-              // logged and ignored — it must not fail the capture.
-              if (videoId && highlightConfig.deleteAfterUpload) {
-                fs.unlink(result.finalPath, (err) => {
-                  if (err) {
-                    this.logger.warn("Could not delete reel after upload", {
-                      courtId: court.courtId,
-                      filePath: result.finalPath,
-                      error: err.message,
-                    });
-                  } else {
-                    this.logger.info("Local reel deleted after upload", {
-                      courtId: court.courtId,
-                      filePath: result.finalPath,
-                      videoId,
-                    });
-                  }
-                });
-              }
-            } else if (result) {
-              // Say WHY there was no upload. Without this the capture simply
-              // ends and a disabled uploader is indistinguishable from a broken
-              // one — you cannot tell from the logs that anything was meant to
-              // happen at all.
-              this.logger.info("Reel upload skipped (not configured)", {
-                courtId: court.courtId,
-                finalPath: result.finalPath,
-                reason: !highlightConfig.uploadEnabled
-                  ? "HIGHLIGHT_UPLOAD_ENABLED is not true"
-                  : "STREAMING_API_KEY is not set",
-              });
-            }
+            if (result) await deliverReel(court.courtId, court.streamKey, result);
           } catch (error) {
             this.logger.error("Highlight capture handler failed", {
               courtId,
@@ -359,6 +382,33 @@ class Application {
             });
           }
         };
+
+        // Reels whose footage was parked (the box was too busy to cut them
+        // live) are made once THAT court's stream has stopped; other courts
+        // may still be live. See ParkedReelWorker.
+        const parkedReelWorker = new ParkedReelWorker({
+          store: parkedReels,
+          runningCourtIds: async () =>
+            (await streamRepository.findRunning()).map((s) => s.courtId),
+          makeReel: async (parked) => {
+            const result = await captureHighlightUseCase.processParked(
+              parked,
+              PARKED_EXTRACT_TIMEOUT_MS
+            );
+            if (!result) return false;
+            if (parked.job.streamKey) {
+              await deliverReel(parked.job.courtId, parked.job.streamKey, result);
+            } else {
+              this.logger.warn("Parked reel made but has no stream key to upload with; kept on disk", {
+                courtId: parked.job.courtId,
+                finalPath: result.finalPath,
+              });
+            }
+            return true;
+          },
+          logger: this.logger,
+        });
+        parkedReelWorker.start();
 
         // Which clicks become reels: one reel per click, at most one booked
         // follow-up reel per 30s, bounces dropped. See HighlightPressScheduler.
