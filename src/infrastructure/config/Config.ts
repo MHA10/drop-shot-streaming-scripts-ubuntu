@@ -86,7 +86,9 @@ export interface AppConfig {
     // contact bounce) and only the first counts. See HighlightPressScheduler.
     pressDedupeSec: number;
     // Buttons mounted on the wrong court: {"<id the button sends>": "<court it
-    // is mounted on>"}. Button presses only. See utils/buttonCourtMap.ts.
+    // is mounted on>"}. List ONLY the wrong buttons; unset/empty = no remapping,
+    // and an unlisted court passes straight through. Button presses only. See
+    // utils/buttonCourtMap.ts.
     buttonCourtMap: Record<string, string>;
     bufferRetentionSec: number;
     outputDir: string;

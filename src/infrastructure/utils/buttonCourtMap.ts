@@ -11,6 +11,15 @@
  *
  * Two swapped buttons need both directions: {"c2":"c1","c1":"c2"}.
  *
+ * ── LIST ONLY THE BUTTONS THAT ARE WRONG ──
+ * - Unset or empty → nothing is remapped; every press goes to the court it
+ *   sends. That is the normal state of a correctly installed venue.
+ * - A court missing from the map passes straight through. Never add a court
+ *   that is already right ("c3":"c3"): it is dropped as a no-op anyway, and it
+ *   hides which buttons are actually swapped.
+ * - Example, Padel One (Dec 2026): Courts 1 and 2 swapped, Court 3 correct →
+ *   two entries, Court 3 not listed.
+ *
  * ── BUSINESS RULES ──
  * - BUTTON presses only. A court's scoreboard uses the same court ID and is
  *   wired to the right court, so scores and names are never remapped.
