@@ -15,6 +15,7 @@ import { StartStreamRequest } from "../../application/interfaces/StartStreamUseC
 import { Config } from "../config/Config";
 import { ensureDirSync } from "../utils/paths";
 import { YoutubeOutputWatch } from "../utils/youtubeOutputWatch";
+import { SPEED_WINDOW_SEC, StreamSpeedWatch } from "../utils/streamSpeedWatch";
 
 export class NodeFFmpegService implements FFmpegService {
   private static readonly VIDEO_EXTS = new Set(["mp4", "gif", "webm", "mov", "avi", "mkv"]);
@@ -102,10 +103,30 @@ export class NodeFFmpegService implements FFmpegService {
       const MAX_SAME_FRAME_COUNT = 10;
       const youtubeWatch = new YoutubeOutputWatch(MAX_SAME_FRAME_COUNT);
       let killedForRestart = false;
+      // Report-only: logs when this stream runs below real time (see
+      // StreamSpeedWatch). Never restarts anything.
+      const speedWatch = new StreamSpeedWatch();
 
       // Monitor stderr for startup confirmation
       process.stderr?.on("data", (data) => {
         const output = data.toString();
+
+        const speed = speedWatch.feed(output);
+        if (speed?.kind === "slow") {
+          this.logger.warn("Stream is running slower than real time", {
+            pid: process.pid,
+            courtId,
+            speed: speed.speed,
+            overSec: SPEED_WINDOW_SEC,
+            effect: "viewers see stutters; reels come out short or are lost",
+          });
+        } else if (speed?.kind === "recovered") {
+          this.logger.info("Stream is back to real-time speed", {
+            pid: process.pid,
+            courtId,
+            speed: speed.speed,
+          });
+        }
 
         const verdict = youtubeWatch.feed(output);
         if (verdict.kind === "ok" && youtubeWatch.stalledReports > 0) {

@@ -17,8 +17,12 @@ import { withLowPriority } from "../utils/lowPriority";
  *
  * ── BUSINESS RULES ──
  * - The clip spans [windowStart, windowEnd]; the trim offset is measured from
- *   the FIRST overlapping segment's start (which sits at or before windowStart,
- *   guaranteed by the buffer manifest's leading-edge check).
+ *   the FIRST overlapping segment's start, clamped at 0. Usually that segment
+ *   starts at or before windowStart. A window with missing footage (a stream
+ *   below real time) may start later: the clip then starts at the first
+ *   footage there is and comes out shorter.
+ * - A clip under 1 s is a failure, not a reel: ffmpeg exits 0 even when
+ *   almost nothing was left to cut.
  * - The extracted clip is RAW (no logos/crop). Ball-tracking reframe + logo
  *   overlay (Phase 5) run on this clip afterwards; here we only get the window
  *   right.
@@ -167,9 +171,17 @@ export class HighlightExtractorService {
             requestedSec: durationSec,
             actualSec: actualSec !== null ? +actualSec.toFixed(2) : undefined,
             lostPct: Math.round(shortfall * 100),
-            hint: "segments went missing mid-read (ffmpeg truncates and still exits 0) — check the pinning warning above",
+            hint: "either the window was missing footage (a stream below real time; see 'missing some footage' above) or segments went missing mid-read (ffmpeg truncates and still exits 0; see the pinning warning above)",
           }
         );
+      }
+      if (actualSec !== null && actualSec < 1) {
+        this.logger.warn("Highlight extraction failed: the clip is under 1 second", {
+          courtId,
+          actualSec: +actualSec.toFixed(2),
+        });
+        await fs.promises.unlink(dest).catch(() => {});
+        return null;
       }
       return dest;
     } catch (error) {
@@ -179,10 +191,14 @@ export class HighlightExtractorService {
       });
       return null;
     } finally {
-      fs.unlink(listPath, () => {}); // best-effort cleanup of the list file
+      // Awaited, not fire-and-forget: a failed live attempt hands its parked
+      // footage to the ParkedReelWorker right after this returns, and the
+      // worker rebuilds this same .pin-<stamp> folder. A delete still running
+      // would remove the worker's links mid-read and truncate its clip.
+      await fs.promises.unlink(listPath).catch(() => {});
       // Drop our hardlinks. For segments the sweeper already unlinked, this is
       // the last reference and the disk space is reclaimed here.
-      fs.rm(pinDir, { recursive: true, force: true }, () => {});
+      await fs.promises.rm(pinDir, { recursive: true, force: true }).catch(() => {});
     }
   }
 

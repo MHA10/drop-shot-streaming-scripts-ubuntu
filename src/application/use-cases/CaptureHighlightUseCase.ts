@@ -39,11 +39,21 @@ export interface CaptureHighlightResult {
  *   people react after seeing the moment).
  * - We must wait until the post-roll footage physically exists in the buffer
  *   (the trailing segment has rolled over and flushed) before extracting.
+ * - A window with missing footage (short edges, or holes over 1 s) still keeps
+ *   what there is: the reel comes out shorter instead of not at all. A stream
+ *   below real time always leaves such holes, and before this every press on
+ *   that court was dropped before its footage was parked (Padel One, 21 Dec
+ *   2026; decided by Hamza, 21 Dec 2026).
+ * - But at least `MIN_FOOTAGE_SEC` of the window must exist. Less is not a
+ *   highlight (a press seconds after a stream starts, or the tail of a stream
+ *   that died), and a clip of a fraction of a second would otherwise be
+ *   uploaded and its footage deleted (code review, 21 Dec 2026).
  *
  * ── WHY IT'S BUILT THIS WAY (change at your peril) ──
- * - Every failure path (no buffer for court, insufficient history, extraction
- *   failure) is logged and returns quietly — a missed highlight must never
- *   throw into or disrupt the live stream or the signal source.
+ * - No buffer for the court, or under MIN_FOOTAGE_SEC of footage in the
+ *   window: logged, returns null. An extraction that fails returns null; one
+ *   that throws is passed to main.ts's handler, which logs it. Either way the
+ *   live stream is never touched, and the parked footage is released first.
  *
  * - The window's segments are PARKED (ParkedReels) before anything heavy
  *   runs. If the reel can't be made now, typically because live streams have
@@ -54,6 +64,9 @@ export interface CaptureHighlightResult {
  * - Do NOT extract before the flush wait, or the trailing segment may be
  *   missing/partial and the clip will be short.
  */
+/** Footage a window needs before it is worth a reel (of the usual 30 s). */
+export const MIN_FOOTAGE_SEC = 10;
+
 export class CaptureHighlightUseCase {
   private readonly config = Config.getInstance().get();
 
@@ -153,13 +166,34 @@ export class CaptureHighlightUseCase {
       return null;
     }
 
-    const segments = manager.getSegmentsInWindow(windowStartMs, windowEndMs);
+    let segments = manager.getSegmentsInWindow(windowStartMs, windowEndMs);
     if (!segments) {
-      this.logger.warn(
-        "Highlight capture aborted: insufficient buffer history for window",
-        { courtId: request.courtId, windowStartMs, windowEndMs }
+      // Keep what there is: a shorter reel beats a lost press.
+      const partial = manager.getSegmentsOverlapping(windowStartMs, windowEndMs);
+      const coveredSec = partial.reduce(
+        (sum, s) =>
+          sum + Math.max(0, Math.min(s.endMs, windowEndMs) - Math.max(s.startMs, windowStartMs)) / 1000,
+        0
       );
-      return null;
+      if (coveredSec < MIN_FOOTAGE_SEC) {
+        this.logger.warn(
+          "Highlight capture aborted: too little buffer footage in the window",
+          { courtId: request.courtId, windowStartMs, windowEndMs, coveredSec, minSec: MIN_FOOTAGE_SEC }
+        );
+        return null;
+      }
+      this.logger.warn(
+        "Highlight window is missing some footage; keeping what there is, the reel will be shorter",
+        {
+          courtId: request.courtId,
+          windowStartMs,
+          windowEndMs,
+          segments: partial.length,
+          haveFromMs: partial[0].startMs,
+          haveToMs: partial[partial.length - 1].endMs,
+        }
+      );
+      segments = partial;
     }
 
     // Keep the footage first, so a failure below costs time, not the reel.
@@ -172,20 +206,27 @@ export class CaptureHighlightUseCase {
         windowEndMs
       ) ?? null;
 
-    const result = await this.produce(
-      request.courtId,
-      parked ? this.parkedReels!.segmentsOf(parked) : segments,
-      windowStartMs,
-      windowEndMs
-    );
-    if (parked) {
-      if (result) {
-        this.parkedReels!.remove(parked);
-      } else {
-        this.logger.info(
-          "Highlight footage kept; the reel will be made after this court's stream ends",
-          { courtId: request.courtId, parkedDir: parked.dir }
-        );
+    let result: CaptureHighlightResult | null = null;
+    try {
+      result = await this.produce(
+        request.courtId,
+        parked ? this.parkedReels!.segmentsOf(parked) : segments,
+        windowStartMs,
+        windowEndMs
+      );
+    } finally {
+      // Always end the live attempt's hold on the folder, even on a throw, or
+      // the worker would never see it and the press would be lost.
+      if (parked) {
+        if (result) {
+          this.parkedReels!.remove(parked);
+        } else {
+          this.parkedReels!.release(parked);
+          this.logger.info(
+            "Highlight footage kept; the reel will be made after this court's stream ends",
+            { courtId: request.courtId, parkedDir: parked.dir }
+          );
+        }
       }
     }
     return result;

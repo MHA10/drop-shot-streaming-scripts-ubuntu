@@ -31,6 +31,20 @@ import { ensureDirSync, safeSegment } from "../utils/paths";
  *   an interrupted park and is cleaned up, never half-processed.
  * - Everything is fail-soft: parking that fails only means the old behaviour
  *   (no second chance), never a thrown error into the capture.
+ * - A folder is "in progress" from park() until the live attempt ends
+ *   (release() or remove()), and list() skips it. Without that, a press just
+ *   before a booking ends is made twice: the live attempt is still cutting
+ *   when the stream stops, the ParkedReelWorker picks the same folder, and two
+ *   ffmpegs write the same temp file (#61 review, 21 Dec 2026: a duplicate
+ *   upload, or a short or broken reel). In memory on purpose: after a restart
+ *   no live attempt is running, so every folder is fair game.
+ * - reel.json holds the court's stream key, so it is owner-only (0600), as
+ *   PendingReelUploads does. Folders that gave up keep it on disk for good.
+ *
+ * ── DO NOT ──
+ * - Do NOT call list() expecting folders still in a live attempt: it hides
+ *   them. Call release() when a live attempt ends without a reel, or the
+ *   footage waits until the next restart.
  */
 export interface ParkedReelJob {
   courtId: string;
@@ -56,6 +70,9 @@ export const PARKED_PREFIX = ".parked-";
 const JOB_FILE = "reel.json";
 
 export class ParkedReels {
+  /** Folders whose live attempt is still running: list() skips them. */
+  private readonly inProgress = new Set<string>();
+
   constructor(
     private readonly outputDir: string,
     private readonly logger: Logger
@@ -108,6 +125,7 @@ export class ParkedReels {
         attempts: 0,
       };
       this.writeJob(dir, job);
+      this.inProgress.add(dir);
       return { dir, job };
     } catch (error) {
       this.logger.warn("Could not keep highlight footage for a later retry", {
@@ -130,7 +148,26 @@ export class ParkedReels {
 
   /** The reel was made: drop the footage. */
   public remove(parked: ParkedReel): void {
-    fs.rm(parked.dir, { recursive: true, force: true }, () => {});
+    // Synchronous (a few hardlinks): the folder is gone before anyone can
+    // list it. If the delete fails it stays hidden, or the worker would make
+    // and upload the same reel again.
+    try {
+      fs.rmSync(parked.dir, { recursive: true, force: true });
+      this.inProgress.delete(parked.dir);
+    } catch (error) {
+      // Hide it whoever called (the live path or the worker), or the next
+      // worker pass would make and upload the same reel again.
+      this.inProgress.add(parked.dir);
+      this.logger.warn("Could not delete a made reel's footage; hidden until restart", {
+        dir: parked.dir,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  }
+
+  /** The live attempt ended without a reel: the worker may take it now. */
+  public release(parked: ParkedReel): void {
+    this.inProgress.delete(parked.dir);
   }
 
   /** Save a changed job (attempt count, give-up flag). */
@@ -165,10 +202,17 @@ export class ParkedReels {
       for (const name of entries) {
         if (!name.startsWith(PARKED_PREFIX)) continue;
         const dir = path.join(courtDir, name);
+        if (this.inProgress.has(dir)) continue; // its live attempt is running
         const jobPath = path.join(dir, JOB_FILE);
         try {
           const job = JSON.parse(fs.readFileSync(jobPath, "utf8")) as ParkedReelJob;
           if (!job.courtId || !Array.isArray(job.segments)) throw new Error("bad reel.json");
+          // Folders parked by 1.0.55 were written readable by every user.
+          try {
+            fs.chmodSync(jobPath, 0o600);
+          } catch {
+            /* best effort */
+          }
           out.push({ dir, job });
         } catch (error) {
           if ((error as NodeJS.ErrnoException).code === "ENOENT") {
@@ -188,7 +232,10 @@ export class ParkedReels {
 
   private writeJob(dir: string, job: ParkedReelJob): void {
     const tmp = path.join(dir, `${JOB_FILE}.tmp`);
-    fs.writeFileSync(tmp, JSON.stringify(job, null, 2));
+    // 0600: this holds the court's stream key. chmod too, because mode only
+    // applies when the file is created and a crash can leave an old tmp.
+    fs.writeFileSync(tmp, JSON.stringify(job, null, 2), { mode: 0o600 });
+    fs.chmodSync(tmp, 0o600);
     fs.renameSync(tmp, path.join(dir, JOB_FILE));
   }
 }
