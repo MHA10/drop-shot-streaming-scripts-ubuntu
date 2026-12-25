@@ -85,7 +85,7 @@ The `DROPSHOT_GROUND_ID` environment variable is automatically passed to the str
 - **Node.js**: Installs specified version via NodeSource repository
 - **PM2**: Global installation with process management
 - **Dependencies**: System packages (curl, wget, git, build-essential)
-- **Log Rotation**: Automatic setup with 3-day retention
+- **Log Rotation**: Automatic setup keeping the last 30 rotated files per log (daily or at 10 MB)
 
 ### ✅ Process Management
 - **Auto-restart**: Automatic process restart on failure
@@ -153,7 +153,7 @@ PM2_MAX_MEMORY_RESTART="4G"
 ├─────────────────────────────────────────────────────────────┤
 │  ┌─────────────────┐  ┌─────────────────┐  ┌──────────────┐ │
 │  │   Node.js       │  │      PM2        │  │ Log Rotation │ │
-│  │   Runtime       │  │   Process Mgr   │  │   (3 days)   │ │
+│  │   Runtime       │  │   Process Mgr   │  │  (30 files)  │ │
 │  └─────────────────┘  └─────────────────┘  └──────────────┘ │
 ├─────────────────────────────────────────────────────────────┤
 │  ┌─────────────────────────────────────────────────────────┐ │
@@ -452,7 +452,7 @@ pm2 describe streamer-groundA
 ### Optimization Tips
 
 1. **Memory Management**: Set appropriate `PM2_MAX_MEMORY_RESTART` values
-2. **Log Rotation**: Keep 3-day retention to balance debugging and disk usage
+2. **Log Rotation**: Keep the last 30 rotated files per log (pm2-logrotate counts files, not days) to balance debugging and disk usage
 3. **Process Monitoring**: Use Keymetrics for centralized monitoring
 4. **Network Optimization**: Ensure stable internet connection for streaming
 5. **System Updates**: Keep Ubuntu and Node.js updated for security
