@@ -1,6 +1,45 @@
-import { spawn } from "child_process";
+/**
+ * Builds, starts, watches and stops the live ffmpeg stream for each court.
+ *
+ * ── IN SIMPLE WORDS ──
+ * Every court's camera becomes a YouTube live stream through one ffmpeg program
+ * that this file starts. It builds that program's command (overlays, ads, the
+ * highlight buffer), restarts it when the YouTube side dies (rules at
+ * startStream), and stops it when the court's stream ends.
+ *
+ * ── BUSINESS RULES ──
+ * - Every venue box runs this same live command, so it must stay byte-identical
+ *   unless a change means to alter it: generate the commands before and after
+ *   a change and compare them.
+ * - A process this run didn't start is stopped only if it is an ffmpeg sending
+ *   to our YouTube address (fix of 30 Dec 2026): boxes also run other ffmpeg
+ *   programs as the same Linux user, such as camera recorders (seen on a box
+ *   29 Dec 2026) and camera previews.
+ *
+ * ── WHY IT'S BUILT THIS WAY (change at your peril) ──
+ * - stopStream() gets process numbers saved on disk by an earlier run (stopped
+ *   at startup after a crash or power cut). It stops one it didn't start only
+ *   if `ps` shows an ffmpeg sending to our YouTube address. Without that, the
+ *   number may now belong to one of those other programs, and a camera
+ *   recording silently dies.
+ * - That `ps` call has a 3 s limit ended by SIGKILL: startup waits on it, and a
+ *   hung `ps` would keep the whole venue off air. Node's default SIGTERM does
+ *   not end a `ps` that ignores it (tested with a stand-in: 8.9 s with SIGTERM,
+ *   3.0 s with SIGKILL).
+ *
+ * ── DO NOT ──
+ * - Don't kill a process number without isOurLiveFfmpeg() saying it's ours.
+ * - Don't log what `ps` prints: it holds the camera login and the stream key.
+ *   (startStream still logs the full command at every start: a known, separate
+ *   problem.)
+ * - Don't change the YouTube address in buildStreamCommand without
+ *   isOurLiveFfmpeg(): leftovers would no longer be recognised, and one left
+ *   after a crash would keep streaming next to the new one.
+ */
+import { execFile, spawn } from "child_process";
 import * as fs from "fs";
 import * as path from "path";
+import { promisify } from "util";
 import { PNG } from "pngjs";
 import { createCanvas } from "@napi-rs/canvas";
 import {
@@ -16,6 +55,8 @@ import { Config } from "../config/Config";
 import { ensureDirSync } from "../utils/paths";
 import { YoutubeOutputWatch } from "../utils/youtubeOutputWatch";
 import { SPEED_WINDOW_SEC, StreamSpeedWatch } from "../utils/streamSpeedWatch";
+
+const execFileAsync = promisify(execFile);
 
 export class NodeFFmpegService implements FFmpegService {
   private static readonly VIDEO_EXTS = new Set(["mp4", "gif", "webm", "mov", "avi", "mkv"]);
@@ -211,11 +252,19 @@ export class NodeFFmpegService implements FFmpegService {
     const ffmpegProcess = this.runningProcesses.get(pid);
     if (!ffmpegProcess) {
       this.logger.warn("Process not found in running processes", { pid });
-      // Try to kill the process anyway using Node.js process.kill
+      // Not started by this run: a stream saved before a crash or power cut. Its
+      // number may since belong to another program of the same user (a camera
+      // recorder on the box), so stop it only if it is still our live ffmpeg.
+      if (!(await this.isOurLiveFfmpeg(pid))) {
+        this.logger.warn("Not stopping process: gone, or not confirmed as this streamer's live ffmpeg", { pid });
+        return;
+      }
       try {
         process.kill(pid, "SIGTERM");
-        // Wait a bit, then force kill if needed
-        setTimeout(() => {
+        // Force kill after 5 s if it is still ours: if it exited, the number may
+        // already belong to another program.
+        setTimeout(async () => {
+          if (!(await this.isOurLiveFfmpeg(pid))) return;
           try {
             process.kill(pid, "SIGKILL");
           } catch (error) {
@@ -263,6 +312,25 @@ export class NodeFFmpegService implements FFmpegService {
         resolve();
       }
     });
+  }
+
+  /**
+   * Is `pid` an ffmpeg sending to our YouTube address (the one output every live
+   * command has, see buildStreamCommand)? Never log what ps prints: it holds the
+   * camera login and the stream key.
+   */
+  private async isOurLiveFfmpeg(pid: number): Promise<boolean> {
+    try {
+      // Time limit, ended by SIGKILL so a ps that ignores SIGTERM can't hold up startup.
+      const { stdout } = await execFileAsync("ps", ["-ww", "-o", "args=", "-p", String(pid)], { timeout: 3000, killSignal: "SIGKILL" });
+      const command = stdout.trim();
+      return (
+        path.basename(command.split(/\s+/)[0]) === "ffmpeg" &&
+        command.includes(`${this.config.get().stream.youtubeRtmpBase}/`)
+      );
+    } catch {
+      return false; // gone, ps missing or too slow: never stop what we can't identify
+    }
   }
 
   public async isProcessRunning(pid: number): Promise<boolean> {
@@ -334,6 +402,7 @@ export class NodeFFmpegService implements FFmpegService {
     adPaths?: AdOverlayPaths,
     highlightBufferDir?: string | null
   ): FFmpegCommand {
+    // isOurLiveFfmpeg() recognises leftover streams by this address: change both together.
     const rtmpUrl = `${this.config.get().stream.youtubeRtmpBase}/${streamKey}`;
     let fakeAudioInputCounter = 0;
 
