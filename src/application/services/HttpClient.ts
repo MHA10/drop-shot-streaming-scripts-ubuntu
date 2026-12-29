@@ -1,5 +1,8 @@
 import { Config } from "../../infrastructure/config/Config";
 
+/** ScoreForwarder queues each court behind its previous send: one hung request must not hold that court's scores. */
+const SCORE_POST_TIMEOUT_MS = 5_000;
+
 export class HttpClient {
   private readonly config = Config.getInstance().get();
 
@@ -97,7 +100,9 @@ export class HttpClient {
       blueGames?: number;
     }
   ): Promise<Response> {
-    const url = `${this.config.server.baseUrl}/api/v1/padel-grounds/${groundId}/courts/${courtId}/scoreboard`;
+    // Encoded: courtId comes off the shared court mesh, and "../" in it would
+    // otherwise point this box's key at another ground's court.
+    const url = `${this.config.server.baseUrl}/api/v1/padel-grounds/${encodeURIComponent(groundId)}/courts/${encodeURIComponent(courtId)}/scoreboard`;
     return fetch(url, {
       method: "POST",
       headers: this.backendHeaders({
@@ -105,6 +110,7 @@ export class HttpClient {
         "Content-Type": "application/json",
       }),
       body: JSON.stringify(body),
+      signal: AbortSignal.timeout(SCORE_POST_TIMEOUT_MS),
     });
   }
 
