@@ -316,12 +316,14 @@ setup_pm2_process() {
         pm2 delete "$process_name" || true
     fi
     
-    # Start new process with environment variables
+    # Start new process with environment variables.
+    # No --watch flag: pm2 reads "--watch false" as "watch a file named false" (seen on 6.0.14).
+    # Off is the default, and it must stay off: the streamer writes its score overlays and logo
+    # into public/ under its working folder, and watching would restart it mid-match.
     pm2 start "$script_path" \
         --name "$process_name" \
         --instances "${PM2_INSTANCES:-1}" \
         --max-memory-restart "${PM2_MAX_MEMORY_RESTART:-4G}" \
-        --watch false \
         --merge-logs \
         --log-date-format "YYYY-MM-DD HH:mm:ss Z" \
         --env DROPSHOT_GROUND_ID="${DROPSHOT_GROUND_ID:-}" || \
