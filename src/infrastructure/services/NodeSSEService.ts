@@ -7,8 +7,6 @@ import { SSEStreamEvent } from "../../domain/events/StreamEvent";
 import { AdSpec } from "../../domain/events/StreamEvent";
 import { Logger } from "../../application/interfaces/Logger";
 
-const DEFAULT_INACTIVITY_TIMEOUT_MS = 90_000;
-
 export class NodeSSEService extends EventEmitter implements SSEService {
   private isActive = false;
   private isConnecting = false;
@@ -18,12 +16,8 @@ export class NodeSSEService extends EventEmitter implements SSEService {
   private retryTimeout?: NodeJS.Timeout;
   private config?: SSEConnectionConfig;
   private abortController?: AbortController;
-  private connectionGen = 0;
 
-  constructor(
-    private readonly logger: Logger,
-    private readonly inactivityTimeoutMs: number = DEFAULT_INACTIVITY_TIMEOUT_MS
-  ) {
+  constructor(private readonly logger: Logger) {
     super();
   }
 
@@ -40,8 +34,6 @@ export class NodeSSEService extends EventEmitter implements SSEService {
     this.logger.info("Stopping SSE client");
 
     this.isActive = false;
-    this.isConnecting = false;
-    this.connectionGen++;
 
     if (this.retryTimeout) {
       clearTimeout(this.retryTimeout);
@@ -86,15 +78,6 @@ export class NodeSSEService extends EventEmitter implements SSEService {
 
     this.logger.info("Manual reconnection requested");
 
-    if (this.retryTimeout) {
-      clearTimeout(this.retryTimeout);
-      this.retryTimeout = undefined;
-    }
-
-    this.isActive = true;
-    this.isConnecting = false;
-    this.connectionGen++;
-
     if (this.abortController) {
       this.abortController.abort();
     }
@@ -113,26 +96,16 @@ export class NodeSSEService extends EventEmitter implements SSEService {
       return;
     }
 
-    if (this.retryTimeout) {
-      clearTimeout(this.retryTimeout);
-      this.retryTimeout = undefined;
-    }
-
     this.isConnecting = true;
-    const myGen = ++this.connectionGen;
 
     // Abort any existing connection attempt
     if (this.abortController) {
       this.abortController.abort();
     }
 
-    const controller = new AbortController();
-    this.abortController = controller;
+    this.abortController = new AbortController();
     this.connectionStatus = "reconnecting";
     this.emitConnectionEvent("reconnecting");
-
-    const streamState = { stalled: false };
-    let connectTimeout: NodeJS.Timeout | undefined;
 
     try {
       this.logger.info("Connecting to SSE endpoint", {
@@ -142,10 +115,7 @@ export class NodeSSEService extends EventEmitter implements SSEService {
 
       // Create timeout promise
       const timeoutPromise = new Promise<never>((_, reject) => {
-        connectTimeout = setTimeout(
-          () => reject(new Error("Connection timeout")),
-          30000
-        );
+        setTimeout(() => reject(new Error("Connection timeout")), 30000);
       });
 
       // Race between fetch and timeout
@@ -161,7 +131,7 @@ export class NodeSSEService extends EventEmitter implements SSEService {
                 ? { "x-streaming-api-key": this.config.streamingApiKey }
                 : {}),
             },
-            signal: controller.signal,
+            signal: this.abortController.signal,
           }
         ),
         timeoutPromise,
@@ -175,11 +145,6 @@ export class NodeSSEService extends EventEmitter implements SSEService {
         throw new Error("No response body received");
       }
 
-      if (!this.isActive || myGen !== this.connectionGen) {
-        controller.abort();
-        return;
-      }
-
       this.connectionStatus = "connected";
       this.retryCount = 0;
       this.isConnecting = false;
@@ -187,88 +152,40 @@ export class NodeSSEService extends EventEmitter implements SSEService {
 
       this.logger.info("SSE connection established");
 
-      // Process the stream until EOF or abort
-      await this.processEventStream(response.body, controller, streamState);
-
-      if (!this.isActive || myGen !== this.connectionGen) {
-        return;
-      }
-
-      // A clean EOF (`done: true`, e.g. server shutdown / instance rotation)
-      // must reconnect just like a network error — otherwise heartbeats keep
-      // reporting the box healthy while SSE events are permanently deaf.
-      this.logger.warn("SSE stream closed by server; scheduling reconnect");
-      this.connectionStatus = "disconnected";
-      this.emitConnectionEvent("disconnected");
-      this.scheduleRetry();
+      // Process the stream
+      await this.processEventStream(response.body);
     } catch (error) {
-      if (myGen === this.connectionGen) {
-        this.isConnecting = false;
-      }
+      this.isConnecting = false;
 
-      if (!this.isActive || myGen !== this.connectionGen) {
-        return;
-      }
-
-      if (
-        error instanceof Error &&
-        error.name === "AbortError" &&
-        !streamState.stalled
-      ) {
+      if (error instanceof Error && error.name === "AbortError") {
         this.logger.info("SSE connection aborted");
         return;
       }
 
-      this.logger.error(
-        streamState.stalled
-          ? "SSE stream stalled (inactivity timeout)"
-          : "SSE connection failed",
-        {
-          error: error instanceof Error ? error.message : String(error),
-          retryCount: this.retryCount,
-        }
-      );
+      this.logger.error("SSE connection failed", {
+        error: error instanceof Error ? error.message : String(error),
+        retryCount: this.retryCount,
+      });
 
       this.connectionStatus = "disconnected";
       this.emitConnectionEvent("disconnected");
 
       // Schedule retry if still active (infinite retries)
-      this.scheduleRetry();
-    } finally {
-      if (connectTimeout) {
-        clearTimeout(connectTimeout);
+      if (this.isActive) {
+        this.scheduleRetry();
       }
     }
   }
 
   private async processEventStream(
-    body: ReadableStream<Uint8Array>,
-    controller: AbortController,
-    streamState: { stalled: boolean }
+    body: ReadableStream<Uint8Array>
   ): Promise<void> {
     const reader = body.getReader();
     const decoder = new TextDecoder();
     let buffer = "";
-    let stallTimer: NodeJS.Timeout | undefined;
-
-    const resetStallTimer = () => {
-      if (stallTimer) clearTimeout(stallTimer);
-      if (this.inactivityTimeoutMs > 0) {
-        stallTimer = setTimeout(() => {
-          streamState.stalled = true;
-          this.logger.warn("SSE stream inactive; aborting to reconnect", {
-            inactivityTimeoutMs: this.inactivityTimeoutMs,
-          });
-          controller.abort();
-        }, this.inactivityTimeoutMs);
-        stallTimer.unref?.();
-      }
-    };
-
-    resetStallTimer();
 
     try {
-      while (this.isActive && !controller.signal.aborted) {
+      while (this.isActive) {
         const { done, value } = await reader.read();
 
         if (done) {
@@ -276,7 +193,6 @@ export class NodeSSEService extends EventEmitter implements SSEService {
           break;
         }
 
-        resetStallTimer();
         buffer += decoder.decode(value, { stream: true });
 
         // Process complete events
@@ -288,14 +204,11 @@ export class NodeSSEService extends EventEmitter implements SSEService {
         buffer = events.remaining;
       }
     } catch (error) {
-      if (!streamState.stalled) {
-        this.logger.error("Error processing SSE stream", {
-          error: error instanceof Error ? error.message : String(error),
-        });
-      }
+      this.logger.error("Error processing SSE stream", {
+        error: error instanceof Error ? error.message : String(error),
+      });
       throw error;
     } finally {
-      if (stallTimer) clearTimeout(stallTimer);
       reader.releaseLock();
     }
   }
@@ -466,15 +379,9 @@ export class NodeSSEService extends EventEmitter implements SSEService {
       delayMs: delay,
     });
 
-    if (this.retryTimeout) {
-      clearTimeout(this.retryTimeout);
-    }
-
     this.retryTimeout = setTimeout(() => {
-      this.retryTimeout = undefined;
       this.connect();
     }, delay);
-    this.retryTimeout.unref?.();
   }
 
   private emitConnectionEvent(
