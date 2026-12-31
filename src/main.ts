@@ -38,6 +38,7 @@ import {
 import { ParkedReels } from "./infrastructure/services/ParkedReels";
 import { ParkedReelWorker } from "./application/services/ParkedReelWorker";
 import { redactSecrets } from "./infrastructure/utils/redact";
+import { VideoEncoding } from "./infrastructure/utils/videoEncoding";
 
 // A parked reel is cut after its stream has ended, so nothing is waiting on it
 // live; give its extraction far longer than the live 2-minute limit.
@@ -90,7 +91,15 @@ class Application {
         config.get().stream.persistentStateDir,
         this.logger
       );
-      const ffmpegService = new NodeFFmpegService(this.logger, config);
+      // Hardware (Quick Sync) or software encoding, decided once by a test
+      // encode. Awaited here so recovered streams already use the result.
+      const videoEncoding = new VideoEncoding(
+        config.get().stream.hwAccel,
+        config.get().stream.hwDevice,
+        this.logger
+      );
+      await videoEncoding.init();
+      const ffmpegService = new NodeFFmpegService(this.logger, config, videoEncoding);
       const sseService = new NodeSSEService(this.logger);
       const adDownloader = new AdDownloaderService(this.logger);
 

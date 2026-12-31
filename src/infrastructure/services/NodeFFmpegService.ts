@@ -16,6 +16,7 @@ import { Config } from "../config/Config";
 import { ensureDirSync } from "../utils/paths";
 import { YoutubeOutputWatch } from "../utils/youtubeOutputWatch";
 import { SPEED_WINDOW_SEC, StreamSpeedWatch } from "../utils/streamSpeedWatch";
+import { HW_UPLOAD_FILTER, HardwareErrorTail, VideoEncoding } from "../utils/videoEncoding";
 
 export class NodeFFmpegService implements FFmpegService {
   private static readonly VIDEO_EXTS = new Set(["mp4", "gif", "webm", "mov", "avi", "mkv"]);
@@ -41,6 +42,9 @@ export class NodeFFmpegService implements FFmpegService {
   constructor(
     private readonly logger: Logger,
     private readonly config: Config,
+    // Hardware/software encoder choice. Defaults to software-only so callers
+    // and tests that don't pass one keep the exact libx264 behaviour.
+    private readonly encoding: VideoEncoding = new VideoEncoding("off", "", logger),
   ) {
     this.clientLogoPath = path.resolve(this.config.get().images.clientPath);
     this.scoreOverlayDir = path.resolve("./public/overlays");
@@ -73,6 +77,8 @@ export class NodeFFmpegService implements FFmpegService {
     adPaths?: AdOverlayPaths,
     highlightBufferDir?: string | null
   ): Promise<FFmpegProcess> {
+    await this.encoding.init();
+    const hw = this.encoding.useHardware(courtId);
     const command = this.buildStreamCommand(
       cameraUrl,
       streamKey,
@@ -80,7 +86,8 @@ export class NodeFFmpegService implements FFmpegService {
       courtId,
       isScorecardActivated,
       adPaths,
-      highlightBufferDir
+      highlightBufferDir,
+      hw
     );
     this.logger.info("Command full form", command);
 
@@ -90,6 +97,7 @@ export class NodeFFmpegService implements FFmpegService {
       streamKey,
       hasAudio,
       courtId,
+      hardwareEncoding: hw,
     });
 
     return new Promise((resolve) => {
@@ -121,9 +129,13 @@ export class NodeFFmpegService implements FFmpegService {
       // StreamSpeedWatch). Never restarts anything.
       const speedWatch = new StreamSpeedWatch();
 
+      // Recent stderr, so an exit can be checked for a hardware error.
+      const stderrTail = new HardwareErrorTail();
+
       // Monitor stderr for startup confirmation
       process.stderr?.on("data", (data) => {
         const output = data.toString();
+        stderrTail.feed(output);
 
         const speed = speedWatch.feed(output);
         if (speed?.kind === "slow") {
@@ -200,6 +212,12 @@ export class NodeFFmpegService implements FFmpegService {
 
         if (process.pid) {
           this.runningProcesses.delete(process.pid);
+        }
+
+        // Before the retry rebuilds the command: a hardware fault counts
+        // toward dropping this court to libx264 (see VideoEncoding).
+        if (code !== 0) {
+          this.encoding.reportStreamExit(courtId, hw, stderrTail.text);
         }
 
         retry.onRetryStream(retry.event);
@@ -348,7 +366,10 @@ export class NodeFFmpegService implements FFmpegService {
     courtId: string,
     isScorecardActivated?: boolean,
     adPaths?: AdOverlayPaths,
-    highlightBufferDir?: string | null
+    highlightBufferDir?: string | null,
+    // Encode on the GPU (h264_vaapi). Filters stay on the CPU; finished frames
+    // are uploaded just before each encoder. See utils/videoEncoding.ts.
+    hw: boolean = false
   ): FFmpegCommand {
     const rtmpUrl = `${this.config.get().stream.youtubeRtmpBase}/${streamKey}`;
     let fakeAudioInputCounter = 0;
@@ -356,8 +377,10 @@ export class NodeFFmpegService implements FFmpegService {
     let args: string[] = [];
 
     // Add input parameters
+    args.push(...this.encoding.deviceArgs(hw));
     args.push("-rtsp_transport", "tcp");
 
+    args.push(...this.encoding.cameraDecodeArgs(hw));
     args.push("-i", cameraUrl.value);
 
     if (!hasAudio) {
@@ -452,8 +475,16 @@ export class NodeFFmpegService implements FFmpegService {
     const holdLastImage = NodeFFmpegService.HOLD_LAST_IMAGE;
 
     // Build filter graph
+    // On hardware the buffer branch is uploaded to the GPU right after the
+    // split, so its own encoder gets GPU frames; the overlay chain is untouched.
     const steps: string[] = highlightBufferEnabled
-      ? ["[0:v] scale=1920:1080 [scaled];", "[scaled] split=2 [base][hlbuf];"]
+      ? hw
+        ? [
+            "[0:v] scale=1920:1080 [scaled];",
+            "[scaled] split=2 [base][hlbufsw];",
+            `[hlbufsw] ${HW_UPLOAD_FILTER} [hlbuf];`,
+          ]
+        : ["[0:v] scale=1920:1080 [scaled];", "[scaled] split=2 [base][hlbuf];"]
       : ["[0:v] scale=1920:1080 [base];"];
 
     if (scoreInputIndex !== null) {
@@ -502,7 +533,7 @@ export class NodeFFmpegService implements FFmpegService {
         steps.push(`[${cur}][${label}] overlay=${pos}${endsWithCamera} [${next}]${isLast ? "" : ";"}`);
         cur = next;
       });
-    } else if (highlightBufferEnabled) {
+    } else if (highlightBufferEnabled || hw) {
       // The highlight buffer branch introduces a second named filtergraph
       // pad ([hlbuf]), so the primary chain's output can no longer rely on
       // ffmpeg's "auto-pick the single unlabeled filtergraph output"
@@ -514,6 +545,15 @@ export class NodeFFmpegService implements FFmpegService {
       steps.push("[tmp1][client] overlay=main_w-overlay_w-10:10");
     }
 
+    // Hardware: the overlay chain's final [vout] is renamed and uploaded to
+    // the GPU, so the encoder below still reads [vout]. Every chain above
+    // labels its last step [vout] when hw is on (see the branches above).
+    if (hw) {
+      const last = steps.length - 1;
+      steps[last] = `${steps[last].replace("[vout]", "[voutsw]")};`;
+      steps.push(`[voutsw] ${HW_UPLOAD_FILTER} [vout]`);
+    }
+
     filterComplex = steps.join(" ");
 
     args.push("-filter_complex", filterComplex);
@@ -523,25 +563,14 @@ export class NodeFFmpegService implements FFmpegService {
     // explicit -map for it are the SAME decision — derive both from one flag
     // so a future output-adding feature can't update one site and forget the
     // other (which would dangle the label or map a non-existent pad).
-    const needsExplicitVout = hasAnyAd || highlightBufferEnabled;
+    const needsExplicitVout = hasAnyAd || highlightBufferEnabled || hw;
     if (needsExplicitVout) {
       args.push("-map", "[vout]");
       args.push("-map", `${fakeAudioInputCounter}:a`);
     }
 
     // audio & video output configurations
-    args.push(
-      "-c:v",
-      "libx264",
-      "-preset",
-      "veryfast",
-      "-b:v",
-      "4500k",
-      "-maxrate",
-      "5000k",
-      "-bufsize",
-      "10000k"
-    );
+    args.push(...this.encoding.codecArgs("live", hw));
     args.push(
       "-c:a",
       "aac",
@@ -593,9 +622,7 @@ export class NodeFFmpegService implements FFmpegService {
         args.push("-an");
       }
       args.push(
-        "-c:v", "libx264",
-        "-preset", "ultrafast",
-        "-b:v", "800k",
+        ...this.encoding.codecArgs("buffer", hw),
         // Force a keyframe exactly every segmentSec. The segment muxer can only
         // cut at keyframes; without this, libx264's default GOP (~250 frames,
         // ~8-10s) governs the real segment length and -segment_time is
