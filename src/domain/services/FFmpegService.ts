@@ -47,9 +47,9 @@ export interface FFmpegService {
   isProcessRunning(pid: number): Promise<boolean>;
 
   /**
-   * Detect if a stream has audio
+   * Detect if a stream has audio; null when the camera did not answer
    */
-  detectAudio(cameraUrl: StreamUrl): Promise<boolean>;
+  detectAudio(cameraUrl: StreamUrl): Promise<boolean | null>;
 
   /**
    * Build FFmpeg command for streaming

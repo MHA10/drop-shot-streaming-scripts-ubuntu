@@ -235,10 +235,15 @@ export class StartStreamUseCase {
         this.logger.info("Detecting audio for stream", {
           streamId: streamId.value,
         });
-        hasAudio = await this.ffmpegService.detectAudio(cameraUrl);
+        // null = the camera didn't answer. That says nothing about its audio, so
+        // keep the last known answer: a camera that comes back right after this
+        // check would otherwise stream silent until the next restart.
+        const detected = await this.ffmpegService.detectAudio(cameraUrl);
+        hasAudio = detected ?? request.lastKnownAudio ?? false;
         this.logger.info("Audio detection result", {
           streamId: streamId.value,
           hasAudio,
+          cameraAnswered: detected !== null,
         });
       }
       stream.setAudio(hasAudio);
@@ -270,7 +275,10 @@ export class StartStreamUseCase {
         await this.streamRepository.save(updatedStream);
 
         // start a new process
-        await this.execute(request, stopUseCase);
+        await this.execute(
+          { ...request, lastKnownAudio: hasAudio },
+          stopUseCase
+        );
       };
 
       // Tear down any rotator left over from a previous run on this court now,

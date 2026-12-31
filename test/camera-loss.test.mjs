@@ -9,9 +9,9 @@
 import { test, after } from "node:test";
 import assert from "node:assert/strict";
 import { createRequire } from "node:module";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { delimiter, join } from "node:path";
 
 const require = createRequire(import.meta.url);
 
@@ -88,4 +88,66 @@ test("one-picture logos never carry shortest, which would end the stream at once
   const logos = steps(build({ score: true, ads: png })).filter((s) => /\[(ds|client)\] overlay=/.test(s));
   assert.equal(logos.length, 2);
   for (const step of logos) assert.doesNotMatch(step, /shortest/);
+});
+
+// ── sound survives a restart ─────────────────────────────────────────────────
+
+const { StartStreamUseCase } = require("../dist/src/application/use-cases/StartStreamUseCase.js");
+const { FileSystemStreamRepository } = require("../dist/src/infrastructure/repositories/FileSystemStreamRepository.js");
+const quiet = { info() {}, warn() {}, error() {}, debug() {} };
+
+/** Starts a stream, then drops it once per extra answer; returns each run's hasAudio. */
+async function audioPerRun(answers) {
+  const runs = [];
+  let drop;
+  const ffmpeg = {
+    detectAudio: async () => answers[runs.length],
+    startStream: async (_url, _key, hasAudio, _court, retry) => {
+      runs.push(hasAudio);
+      drop = () => retry.onRetryStream(retry.event);
+      return { pid: process.pid };
+    },
+    isProcessRunning: async () => false,
+  };
+  const useCase = new StartStreamUseCase(
+    new FileSystemStreamRepository(mkdtempSync(join(dir, "registry-")), quiet),
+    ffmpeg, quiet, { goLiveYouTube: async () => {} },
+    { hasAnimatedAds: () => false }, { stop() {}, set() {} }, { stop() {}, set() {} }
+  );
+  await useCase.execute(
+    { cameraUrl: "rtsp://camera.invalid/stream", streamKey: "key", courtId: "court", detectAudio: true },
+    { execute: async () => {} }
+  );
+  while (runs.length < answers.length) await drop();
+  return runs;
+}
+
+test("a camera that is offline during the audio check keeps its sound", async () => {
+  assert.deepEqual(await audioPerRun([true, null, null]), [true, true, true]);
+});
+
+test("a camera that answers is believed, so switching its microphone off still works", async () => {
+  assert.deepEqual(await audioPerRun([true, null, false, null]), [true, true, false, false]);
+});
+
+test("a camera never heard from is treated as having no audio, as before", async () => {
+  assert.deepEqual(await audioPerRun([null, true]), [false, true]);
+});
+
+test("audio check: yes, no, and no answer are three different results", async () => {
+  const bin = mkdtempSync(join(dir, "bin-"));
+  const realPath = process.env.PATH;
+  const probe = async (stderr) => {
+    writeFileSync(join(bin, "ffmpeg"), `#!/bin/sh\nprintf '%s\\n' "${stderr}" >&2\nexit 1\n`);
+    chmodSync(join(bin, "ffmpeg"), 0o755);
+    return service.detectAudio({ value: "rtsp://camera.invalid/stream" });
+  };
+  process.env.PATH = bin + delimiter + realPath;
+  try {
+    assert.equal(await probe("  Stream #0:0: Video: h264\n  Stream #0:1: Audio: pcm_mulaw, 8000 Hz"), true);
+    assert.equal(await probe("  Stream #0:0: Video: h264"), false);
+    assert.equal(await probe("Error opening input: No route to host"), null);
+  } finally {
+    process.env.PATH = realPath;
+  }
 });

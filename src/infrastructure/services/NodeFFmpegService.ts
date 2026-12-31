@@ -289,7 +289,13 @@ export class NodeFFmpegService implements FFmpegService {
     }
   }
 
-  public async detectAudio(cameraUrl: StreamUrl): Promise<boolean> {
+  /** ffmpeg lists a camera's streams once it answers; no list = no answer. */
+  private static audioFromProbe(stderr: string): boolean | null {
+    if (/Stream #.*Audio:/.test(stderr)) return true;
+    return /Stream #/.test(stderr) ? false : null;
+  }
+
+  public async detectAudio(cameraUrl: StreamUrl): Promise<boolean | null> {
     this.logger.info("Detecting audio for stream", {
       cameraUrl: cameraUrl.value,
     });
@@ -311,30 +317,26 @@ export class NodeFFmpegService implements FFmpegService {
         stdio: ["ignore", "pipe", "pipe"],
       });
 
-      let hasAudio = false;
+      let output = "";
       const timeout = setTimeout(() => {
         process.kill("SIGTERM");
-        resolve(hasAudio);
+        resolve(NodeFFmpegService.audioFromProbe(output));
       }, 10000); // 10 second timeout
 
       process.stderr?.on("data", (data) => {
-        const output = data.toString();
-
-        // Look for audio stream indicators
-        if (output.includes("Stream #") && output.includes("Audio:")) {
-          hasAudio = true;
-        }
+        output += data.toString();
       });
 
-      process.on("exit", () => {
+      // "close", not "exit": by then all of stderr has been read.
+      process.on("close", () => {
         clearTimeout(timeout);
-        resolve(hasAudio);
+        resolve(NodeFFmpegService.audioFromProbe(output));
       });
 
       process.on("error", (error) => {
         this.logger.error("Audio detection error", { error: error.message });
         clearTimeout(timeout);
-        resolve(false);
+        resolve(null);
       });
     });
   }
