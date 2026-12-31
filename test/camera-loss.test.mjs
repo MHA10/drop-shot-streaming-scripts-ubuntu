@@ -96,12 +96,12 @@ const { StartStreamUseCase } = require("../dist/src/application/use-cases/StartS
 const { FileSystemStreamRepository } = require("../dist/src/infrastructure/repositories/FileSystemStreamRepository.js");
 const quiet = { info() {}, warn() {}, error() {}, debug() {} };
 
-/** Starts a stream, then drops it once per extra answer; returns each run's hasAudio. */
-async function audioPerRun(answers) {
+/** The real use case around a pretend ffmpeg; `runs` collects each run's hasAudio. */
+function pretendStreamer(detectAudio, { pauseMs = 0 } = {}) {
   const runs = [];
   let drop;
   const ffmpeg = {
-    detectAudio: async () => answers[runs.length],
+    detectAudio: async () => detectAudio(runs.length),
     startStream: async (_url, _key, hasAudio, _court, retry) => {
       runs.push(hasAudio);
       drop = () => retry.onRetryStream(retry.event);
@@ -109,17 +109,27 @@ async function audioPerRun(answers) {
     },
     isProcessRunning: async () => false,
   };
+  const repository = new FileSystemStreamRepository(mkdtempSync(join(dir, "registry-")), quiet);
   const useCase = new StartStreamUseCase(
-    new FileSystemStreamRepository(mkdtempSync(join(dir, "registry-")), quiet),
+    repository,
     ffmpeg, quiet, { goLiveYouTube: async () => {} },
     { hasAnimatedAds: () => false }, { stop() {}, set() {} }, { stop() {}, set() {} }
   );
-  await useCase.execute(
-    { cameraUrl: "rtsp://camera.invalid/stream", streamKey: "key", courtId: "court", detectAudio: true },
-    { execute: async () => {} }
-  );
-  while (runs.length < answers.length) await drop();
-  return runs;
+  useCase.RETRY_PAUSE_MS = pauseMs;
+  const start = () =>
+    useCase.execute(
+      { cameraUrl: "rtsp://camera.invalid/stream", streamKey: "key", courtId: "court", detectAudio: true },
+      { execute: async () => {} }
+    );
+  return { runs, repository, useCase, start, drop: () => drop() };
+}
+
+/** Starts a stream, then drops it once per extra answer; returns each run's hasAudio. */
+async function audioPerRun(answers) {
+  const s = pretendStreamer((run) => answers[run]);
+  await s.start();
+  while (s.runs.length < answers.length) await s.drop();
+  return s.runs;
 }
 
 test("a camera that is offline during the audio check keeps its sound", async () => {
@@ -150,4 +160,31 @@ test("audio check: yes, no, and no answer are three different results", async ()
   } finally {
     process.env.PATH = realPath;
   }
+});
+
+// ── retry pace ───────────────────────────────────────────────────────────────
+
+test("a run that died quickly is retried after a pause, a long one at once", async () => {
+  const s = pretendStreamer(() => true, { pauseMs: 150 });
+  await s.start();
+  let t = Date.now();
+  await s.drop();
+  assert.ok(Date.now() - t >= 145, "an offline camera must not be retried in a tight loop");
+
+  s.useCase.SHORT_RUN_MS = 0; // now every run counts as a long one
+  t = Date.now();
+  await s.drop();
+  assert.ok(Date.now() - t < 145, "a real stream reconnects without waiting");
+  assert.equal(s.runs.length, 3);
+});
+
+test("a stop during the pause wins: the stream is not started again", async () => {
+  const s = pretendStreamer(() => true, { pauseMs: 100 });
+  await s.start();
+  const retry = s.drop();
+  const [stream] = await s.repository.findRunning();
+  stream.stop();
+  await s.repository.save(stream);
+  await retry;
+  assert.equal(s.runs.length, 1);
 });
