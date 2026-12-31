@@ -14,6 +14,7 @@ import { StopStreamUseCase } from "./application/use-cases/StopStreamUseCase";
 import { StreamManagerService } from "./application/services/StreamManagerService";
 import { HttpClient } from "./application/services/HttpClient";
 import { ScoreboardNamesForwarder } from "./application/services/ScoreboardNamesForwarder";
+import { ScoreForwarder } from "./application/services/ScoreForwarder";
 import { RemoteLogger } from "./infrastructure/logging/RemoteLogger";
 import { SupabaseService } from "./infrastructure/services/SupabaseService";
 import { SupabaseListener } from "./infrastructure/listeners/SupabaseListener";
@@ -36,12 +37,12 @@ import {
 } from "./application/use-cases/CaptureHighlightUseCase";
 import { ParkedReels } from "./infrastructure/services/ParkedReels";
 import { ParkedReelWorker } from "./application/services/ParkedReelWorker";
+import { redactSecrets } from "./infrastructure/utils/redact";
 import { VideoEncoding } from "./infrastructure/utils/videoEncoding";
 
 // A parked reel is cut after its stream has ended, so nothing is waiting on it
 // live; give its extraction far longer than the live 2-minute limit.
 const PARKED_EXTRACT_TIMEOUT_MS = 15 * 60_000;
-import { redactSecrets } from "./infrastructure/utils/redact";
 
 class Application {
   private streamManager?: StreamManagerService;
@@ -58,111 +59,17 @@ class Application {
     "debug"
   );
   private readonly httpClient = new HttpClient();
-  /** Last state forwarded per court, to suppress redundant identical writes. */
-  private readonly lastScoreByCourt = new Map<string, string>();
-  /** Courts the backend has rejected, so we stop retrying them every packet. */
-  private readonly rejectedScoreCourts = new Set<string>();
 
   /**
-   * Forward score packets from the court hardware to the backend, which writes
-   * them to Supabase — the single source of truth the scorecard overlay already
-   * reads. The streamer is a bridge here, not a second source.
-   *
-   * ── WHY THE DEDUPE AND THE REJECT-SET ──
-   * At a multi-court venue this ESP32 also relays the NEIGHBOURING court's
-   * traffic (shared mesh credentials; the firmware does no filtering). We can't
-   * filter locally — we don't know which courts belong to this ground — so the
-   * backend validates it. But an un-suppressed reject would then POST and 400
-   * on every packet from that court, forever. First rejection is logged, then
-   * that court is dropped silently.
-   *
-   * ── LOGGING (Hassan 2026-11-30) ──
-   * Every forward that reaches the backend is logged with its answer and time
-   * ("Score forwarded"), so a score that the board sent but the stream never
-   * showed can be followed: board -> "ESP32 score received" (serial reader) ->
-   * "Score forwarded" -> Supabase -> the overlay. Only changes are forwarded, so
-   * this is one line per point, not one per resend.
-   *
-   * ── DO NOT ──
-   * - Do NOT throw from here. A scoring failure must never disturb the live
-   *   stream; every path swallows and logs.
+   * Forward score packets from the court hardware to the backend, one at a time
+   * per court and in order (see ScoreForwarder for the rules and the why).
    */
   private wireScoreForwarding(groundId: string): void {
     if (!this.highlightSignalSource) return;
     this.logger.info("ESP32 score forwarding enabled", { groundId });
 
-    this.highlightSignalSource.onScore(async (score) => {
-      // outside the try: a rejected request logs its time too
-      const sentAt = Date.now();
-      try {
-        if (this.rejectedScoreCourts.has(score.courtId)) return;
-
-        // Absolute state — identical repeats carry no information.
-        const fingerprint = JSON.stringify([
-          score.mode,
-          score.scoreA,
-          score.scoreB,
-          score.gamesA,
-          score.gamesB,
-        ]);
-        if (this.lastScoreByCourt.get(score.courtId) === fingerprint) return;
-
-        // Firmware mode -> the backend's enum. Unknown/absent is omitted so the
-        // existing row keeps its mode rather than being forced to a guess.
-        const mode =
-          score.mode === "AMER"
-            ? "americano"
-            : score.mode === "TENNIS"
-              ? "standard"
-              : undefined;
-
-        const res = await this.httpClient.postScoreboard(groundId, score.courtId, {
-          mode,
-          // A -> red (left/top), B -> blue (right/bottom), matching the overlay.
-          redScore: score.scoreA,
-          blueScore: score.scoreB,
-          redGames: score.gamesA,
-          blueGames: score.gamesB,
-        });
-
-        if (res.ok) {
-          this.lastScoreByCourt.set(score.courtId, fingerprint);
-          this.logger.info("Score forwarded", {
-            courtId: score.courtId,
-            mode,
-            redScore: score.scoreA,
-            blueScore: score.scoreB,
-            redGames: score.gamesA,
-            blueGames: score.gamesB,
-            status: res.status,
-            ms: Date.now() - sentAt,
-          });
-          return;
-        }
-
-        // 400/404 = this court isn't ours (mesh bleed from another ground).
-        // Expected at shared venues; log once, then ignore that court.
-        if (res.status === 400 || res.status === 404) {
-          this.rejectedScoreCourts.add(score.courtId);
-          this.logger.info(
-            "Ignoring score for a court the backend does not recognise for this ground",
-            { courtId: score.courtId, status: res.status }
-          );
-          return;
-        }
-        this.logger.warn("Score forward failed", {
-          courtId: score.courtId,
-          status: res.status,
-          ms: Date.now() - sentAt,
-        });
-      } catch (error) {
-        this.logger.warn("Score forward errored", {
-          courtId: score.courtId,
-          error: error instanceof Error ? error.message : String(error),
-          ms: Date.now() - sentAt,
-        });
-      }
-    });
+    const forwarder = new ScoreForwarder(groundId, this.httpClient, this.logger);
+    this.highlightSignalSource.onScore((score) => void forwarder.forward(score));
   }
 
   public async start(): Promise<void> {
@@ -236,8 +143,7 @@ class Application {
         // Capture pipeline: signal → cut window → (reframe) → overlay logos.
         const highlightExtractor = new HighlightExtractorService(
           highlightConfig.outputDir,
-          this.logger,
-          videoEncoding
+          this.logger
         );
         // Ball-tracking reframer: real Python/OpenCV impl only when enabled,
         // else a no-op (full-frame). Off by default until tuned on real footage.
@@ -255,8 +161,7 @@ class Application {
           path.resolve(config.get().images.clientPath),
           this.logger,
           highlightConfig.clientLogoScale,
-          highlightConfig.clientLogoOpacity,
-          videoEncoding
+          highlightConfig.clientLogoOpacity
         );
         // Footage for presses whose reel can't be made live waits here.
         const parkedReels = new ParkedReels(highlightConfig.outputDir, this.logger);
@@ -296,9 +201,6 @@ class Application {
           : null;
         pendingReelUploads?.start();
         // Makes one reel: the window ending at `pressAtMs`, then the upload.
-        // Called by the press scheduler, either for a click or for a chained
-        // follow-up reel. The court is looked up again here because a booked
-        // follow-up runs ~30s after the click, and the stream may have stopped.
         // Hands a finished reel to the uploader (or says why it won't).
         // Shared by live reels and parked reels made after their stream ended.
         const deliverReel = async (
@@ -363,6 +265,9 @@ class Application {
           }
         };
 
+        // Called by the press scheduler, either for a click or for a chained
+        // follow-up reel. The court is looked up again here because a booked
+        // follow-up runs ~30s after the click, and the stream may have stopped.
         const makeReel = async (courtId: string, pressAtMs: number, reason: ReelReason) => {
           try {
             const running = await streamRepository.findRunning();

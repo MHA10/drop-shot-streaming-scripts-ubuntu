@@ -161,6 +161,16 @@ export interface AppConfig {
   environment: string;
 }
 
+/** VIDEO_HW_ACCEL. Off in any of the usual spellings; unknown values are off too. */
+export function parseHwAccel(value: string): "auto" | "off" {
+  const v = value.trim().toLowerCase();
+  if (["", "auto", "on", "true", "1", "yes"].includes(v)) return "auto";
+  if (!["off", "false", "0", "no"].includes(v)) {
+    console.warn(`[CONFIG] VIDEO_HW_ACCEL="${value}" is not auto or off; using off`);
+  }
+  return "off";
+}
+
 export class Config {
   private static instance: Config;
   private config: AppConfig;
@@ -212,10 +222,7 @@ export class Config {
         maxRetries: parseInt(this.getEnvVar("SSE_MAX_RETRIES", "10")),
       },
       stream: {
-        hwAccel:
-          this.getEnvVar("VIDEO_HW_ACCEL", "auto").trim().toLowerCase() === "off"
-            ? "off"
-            : "auto",
+        hwAccel: parseHwAccel(this.getEnvVar("VIDEO_HW_ACCEL", "auto")),
         hwDevice: this.getEnvVar("VIDEO_HW_DEVICE", "/dev/dri/renderD128"),
         persistentStateDir: this.getEnvVar(
           "PERSISTENT_STATE_DIR",

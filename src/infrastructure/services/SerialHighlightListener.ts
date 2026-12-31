@@ -284,7 +284,9 @@ export class SerialHighlightListener
   // `touch <file>` is one press with no court (the first running court gets
   // it). To press specific buttons, write one court ID per line, as the button
   // would send it: each line is a separate press and goes through the button
-  // map like a real one. `printf 'id1\nid2\n' > <file>`
+  // map like a real one. Write it elsewhere and move it into place, or this
+  // poll can catch the file half-written:
+  // `printf 'id1\nid2\n' > <file>.tmp && mv <file>.tmp <file>`
   private startTriggerFileWatch(): void {
     if (!this.triggerFile) return;
     this.logger.info("Highlight manual trigger file watch enabled", {

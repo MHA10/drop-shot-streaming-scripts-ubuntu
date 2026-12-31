@@ -35,7 +35,9 @@ import { Logger } from "../../application/interfaces/Logger";
  *   fired near the retention edge will have its oldest needed chunk already
  *   deleted.
  * - Do NOT assume `getSegmentsInWindow` returns a value — it returns null when
- *   the buffer lacks the requested leading history (callers must handle it).
+ *   the window has a short edge or a hole over 1 s (callers must handle it).
+ *   `getSegmentsOverlapping` skips those checks on purpose: a press keeps the
+ *   footage there is, and a shorter reel beats a lost one.
  */
 
 export interface SegmentRecord {
@@ -97,12 +99,7 @@ export class HighlightBufferManager {
     startMs: number,
     endMs: number
   ): SegmentRecord[] | null {
-    const all = this.readSegments();
-    if (all.length === 0) return null;
-
-    const overlapping = all.filter(
-      (s) => s.endMs > startMs && s.startMs < endMs
-    );
+    const overlapping = this.getSegmentsOverlapping(startMs, endMs);
     if (overlapping.length === 0) return null;
 
     // Leading edge must be present — we can never recover un-buffered past.
@@ -133,7 +130,7 @@ export class HighlightBufferManager {
     const maxJoinGapMs = 1000;
     for (let i = 1; i < overlapping.length; i++) {
       if (overlapping[i].startMs - overlapping[i - 1].endMs > maxJoinGapMs) {
-        this.logger.warn("Highlight window has a segment gap; aborting", {
+        this.logger.warn("Highlight window has a segment gap", {
           courtId: this.courtId,
           gapAfterMs: overlapping[i - 1].endMs,
           nextStartMs: overlapping[i].startMs,
@@ -143,6 +140,16 @@ export class HighlightBufferManager {
     }
 
     return overlapping;
+  }
+
+  /**
+   * Every segment overlapping [startMs, endMs], oldest first, with no edge or
+   * hole checks. For when getSegmentsInWindow says no: a press keeps the
+   * footage there is rather than nothing (a stream below real time leaves
+   * holes and short edges, and every press was lost; Padel One, 21 Dec 2026).
+   */
+  public getSegmentsOverlapping(startMs: number, endMs: number): SegmentRecord[] {
+    return this.readSegments().filter((s) => s.endMs > startMs && s.startMs < endMs);
   }
 
   // Best-effort deletion of segments whose last frame is older than retention.

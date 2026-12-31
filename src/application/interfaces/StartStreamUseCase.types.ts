@@ -7,6 +7,11 @@ export interface StartStreamRequest {
   streamKey: string;
   courtId: string;
   detectAudio?: boolean;
+  /**
+   * Set on a retry: what the previous run found out about the camera's audio.
+   * Used when the camera is still offline while audio is being detected.
+   */
+  lastKnownAudio?: boolean;
   isScorecardActivated?: boolean;
   ads?: AdSpec[];
 }

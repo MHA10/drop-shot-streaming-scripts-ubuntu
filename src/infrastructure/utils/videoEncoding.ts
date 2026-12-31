@@ -29,17 +29,29 @@ import { Logger } from "../../application/interfaces/Logger";
  * - If a court's live ffmpeg dies twice with a hardware error, that court
  *   switches to libx264 until the next restart, so a hardware fault can never
  *   keep a stream in a restart loop.
+ * - Only the live stream and its highlight buffer use the hardware. Reels stay
+ *   on libx264 at low CPU priority: the video engine has no priorities, so a
+ *   full-speed reel encode there would compete with the live streams.
  * - Overlays (logos, score, ads) and scaling stay on the CPU, unchanged. Only
  *   the finished frame is uploaded to the GPU for encoding (`hwupload`).
  */
-export type EncodeProfile = "live" | "buffer" | "clip";
+export type EncodeProfile = "live" | "buffer";
 
 /** ffmpeg filter that moves a CPU frame onto the GPU for h264_vaapi. */
 export const HW_UPLOAD_FILTER = "format=nv12,hwupload";
 
-/** stderr that means the HARDWARE failed, not the camera or the network. */
+/**
+ * Error lines printed by the hardware parts themselves. Never match a bare
+ * "vaapi": every healthy hardware run prints it in its stream list, and a
+ * camera too wide for the hardware decoder prints it while falling back to
+ * software decoding. Never match "libva:" lines either: libva prints "init
+ * failed" for each driver it tries before finding the one that works.
+ */
 const HW_ERROR =
-  /vaapi|hwupload|hw_frames|hwframe|hardware device|Failed to (?:create|initialise|initialize|map|upload|sync)|VA error|libva|\/dev\/dri/i;
+  /\[(?:h264_vaapi|Parsed_hwupload_\d+|AVHWDeviceContext|AVHWFramesContext) @ [^\]]+\](?! libva:)[^\r\n]*(?:fail|error|unable|cannot|invalid|not support|No VA display)/i;
+
+/** YouTube wants a keyframe at least every 4 s; h264_vaapi's default is 120 frames. */
+const LIVE_HW_KEYFRAME_ARGS = ["-force_key_frames", "expr:gte(t,n_forced*2)"];
 
 /** Live rate control; also what the startup test encode must prove works. */
 const LIVE_HW_RATE_ARGS = ["-b:v", "4500k", "-maxrate", "5000k", "-bufsize", "10000k"];
@@ -124,11 +136,9 @@ export class VideoEncoding {
     if (hw) {
       switch (profile) {
         case "live":
-          return ["-c:v", "h264_vaapi", ...LIVE_HW_RATE_ARGS];
+          return ["-c:v", "h264_vaapi", ...LIVE_HW_RATE_ARGS, ...LIVE_HW_KEYFRAME_ARGS];
         case "buffer":
           return ["-c:v", "h264_vaapi", "-b:v", "800k"];
-        case "clip":
-          return ["-c:v", "h264_vaapi", "-b:v", "6M", "-maxrate", "8M", "-bufsize", "12M"];
       }
     }
     switch (profile) {
@@ -136,8 +146,6 @@ export class VideoEncoding {
         return ["-c:v", "libx264", "-preset", "veryfast", "-b:v", "4500k", "-maxrate", "5000k", "-bufsize", "10000k"];
       case "buffer":
         return ["-c:v", "libx264", "-preset", "ultrafast", "-b:v", "800k"];
-      case "clip":
-        return ["-c:v", "libx264", "-preset", "veryfast"];
     }
   }
 
@@ -185,7 +193,7 @@ export function probeVaapiEncode(device: string): Promise<{ ok: boolean; detail?
       "-hide_banner", "-v", "error",
       "-init_hw_device", `vaapi=va:${device}`,
       "-filter_hw_device", "va",
-      "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=25:duration=1",
+      "-f", "lavfi", "-i", "testsrc2=size=1920x1080:rate=25:duration=1",
       "-vf", HW_UPLOAD_FILTER,
       // The LIVE stream's rate control, not the encoder's default. Ubuntu's
       // free Intel driver encodes on Skylake (HD 530) in constant-quality
@@ -213,8 +221,28 @@ export function probeVaapiEncode(device: string): Promise<{ ok: boolean; detail?
   });
 }
 
-/** Last ~2 KB of a growing stderr string (for exit diagnostics). */
-export function keepTail(acc: string, chunk: string, max = 2048): string {
-  const s = acc + chunk;
-  return s.length > max ? s.slice(-max) : s;
+/**
+ * The last ~2 KB of a live ffmpeg's stderr, for judging why it exited. Start-up
+ * output is dropped at the first `frame=` report: once frames are flowing, the
+ * hardware opened fine and anything printed before that is not why it died.
+ */
+export class HardwareErrorTail {
+  private tail = "";
+  private started = false;
+
+  public feed(chunk: string): void {
+    let s = this.tail + chunk;
+    if (!this.started) {
+      const firstFrame = s.search(/frame=\s*[1-9]/);
+      if (firstFrame >= 0) {
+        this.started = true;
+        s = s.slice(firstFrame);
+      }
+    }
+    this.tail = s.slice(-2048);
+  }
+
+  public get text(): string {
+    return this.tail;
+  }
 }

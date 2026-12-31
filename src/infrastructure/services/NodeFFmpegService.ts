@@ -15,10 +15,25 @@ import { StartStreamRequest } from "../../application/interfaces/StartStreamUseC
 import { Config } from "../config/Config";
 import { ensureDirSync } from "../utils/paths";
 import { YoutubeOutputWatch } from "../utils/youtubeOutputWatch";
-import { HW_UPLOAD_FILTER, VideoEncoding, keepTail } from "../utils/videoEncoding";
+import { SPEED_WINDOW_SEC, StreamSpeedWatch } from "../utils/streamSpeedWatch";
+import { HW_UPLOAD_FILTER, HardwareErrorTail, VideoEncoding } from "../utils/videoEncoding";
 
 export class NodeFFmpegService implements FFmpegService {
   private static readonly VIDEO_EXTS = new Set(["mp4", "gif", "webm", "mov", "avi", "mkv"]);
+
+  // Camera loss (Hello Padel, 31 Dec 2026). The scoreboard and ad inputs loop
+  // forever, so when the camera's connection dropped, `overlay` kept producing
+  // frames from the camera's last picture, as fast as the CPU allowed. ffmpeg
+  // never exited, so nothing restarted the stream.
+  //  - OVERLAY_ENDS_WITH_CAMERA ends the video when the camera ends. ffmpeg
+  //    then exits and the exit handler reconnects.
+  //  - HOLD_LAST_IMAGE goes with it: `shortest` also ends the video when the
+  //    IMAGE input ends, and an unreadable scoreboard/ad file ends that input.
+  //    Holding its last frame keeps a bad image from ending the live stream.
+  // A camera that stays connected but goes silent is a different case: `frame=`
+  // stops and YoutubeOutputWatch restarts the stream.
+  private static readonly OVERLAY_ENDS_WITH_CAMERA = ":shortest=1";
+  private static readonly HOLD_LAST_IMAGE = ",tpad=stop=-1:stop_mode=clone";
 
   private readonly runningProcesses: Map<number, FFmpegProcess> = new Map();
   private readonly clientLogoPath: string;
@@ -110,14 +125,34 @@ export class NodeFFmpegService implements FFmpegService {
       const MAX_SAME_FRAME_COUNT = 10;
       const youtubeWatch = new YoutubeOutputWatch(MAX_SAME_FRAME_COUNT);
       let killedForRestart = false;
+      // Report-only: logs when this stream runs below real time (see
+      // StreamSpeedWatch). Never restarts anything.
+      const speedWatch = new StreamSpeedWatch();
 
-      // Last ~2 KB of stderr, so an exit can be checked for a hardware error.
-      let stderrTail = "";
+      // Recent stderr, so an exit can be checked for a hardware error.
+      const stderrTail = new HardwareErrorTail();
 
       // Monitor stderr for startup confirmation
       process.stderr?.on("data", (data) => {
         const output = data.toString();
-        stderrTail = keepTail(stderrTail, output);
+        stderrTail.feed(output);
+
+        const speed = speedWatch.feed(output);
+        if (speed?.kind === "slow") {
+          this.logger.warn("Stream is running slower than real time", {
+            pid: process.pid,
+            courtId,
+            speed: speed.speed,
+            overSec: SPEED_WINDOW_SEC,
+            effect: "viewers see stutters; reels come out short or are lost",
+          });
+        } else if (speed?.kind === "recovered") {
+          this.logger.info("Stream is back to real-time speed", {
+            pid: process.pid,
+            courtId,
+            speed: speed.speed,
+          });
+        }
 
         const verdict = youtubeWatch.feed(output);
         if (verdict.kind === "ok" && youtubeWatch.stalledReports > 0) {
@@ -182,7 +217,7 @@ export class NodeFFmpegService implements FFmpegService {
         // Before the retry rebuilds the command: a hardware fault counts
         // toward dropping this court to libx264 (see VideoEncoding).
         if (code !== 0) {
-          this.encoding.reportStreamExit(courtId, hw, stderrTail);
+          this.encoding.reportStreamExit(courtId, hw, stderrTail.text);
         }
 
         retry.onRetryStream(retry.event);
@@ -272,7 +307,13 @@ export class NodeFFmpegService implements FFmpegService {
     }
   }
 
-  public async detectAudio(cameraUrl: StreamUrl): Promise<boolean> {
+  /** ffmpeg lists a camera's streams once it answers; no list = no answer. */
+  private static audioFromProbe(stderr: string): boolean | null {
+    if (/Stream #.*Audio:/.test(stderr)) return true;
+    return /Stream #/.test(stderr) ? false : null;
+  }
+
+  public async detectAudio(cameraUrl: StreamUrl): Promise<boolean | null> {
     this.logger.info("Detecting audio for stream", {
       cameraUrl: cameraUrl.value,
     });
@@ -294,30 +335,26 @@ export class NodeFFmpegService implements FFmpegService {
         stdio: ["ignore", "pipe", "pipe"],
       });
 
-      let hasAudio = false;
+      let output = "";
       const timeout = setTimeout(() => {
         process.kill("SIGTERM");
-        resolve(hasAudio);
+        resolve(NodeFFmpegService.audioFromProbe(output));
       }, 10000); // 10 second timeout
 
       process.stderr?.on("data", (data) => {
-        const output = data.toString();
-
-        // Look for audio stream indicators
-        if (output.includes("Stream #") && output.includes("Audio:")) {
-          hasAudio = true;
-        }
+        output += data.toString();
       });
 
-      process.on("exit", () => {
+      // "close", not "exit": by then all of stderr has been read.
+      process.on("close", () => {
         clearTimeout(timeout);
-        resolve(hasAudio);
+        resolve(NodeFFmpegService.audioFromProbe(output));
       });
 
       process.on("error", (error) => {
         this.logger.error("Audio detection error", { error: error.message });
         clearTimeout(timeout);
-        resolve(false);
+        resolve(null);
       });
     });
   }
@@ -434,6 +471,9 @@ export class NodeFFmpegService implements FFmpegService {
       }
     }
 
+    const endsWithCamera = NodeFFmpegService.OVERLAY_ENDS_WITH_CAMERA;
+    const holdLastImage = NodeFFmpegService.HOLD_LAST_IMAGE;
+
     // Build filter graph
     // On hardware the buffer branch is uploaded to the GPU right after the
     // split, so its own encoder gets GPU frames; the overlay chain is untouched.
@@ -449,7 +489,7 @@ export class NodeFFmpegService implements FFmpegService {
 
     if (scoreInputIndex !== null) {
       steps.push(
-        `[${scoreInputIndex}:v] scale=420:-1:force_original_aspect_ratio=decrease [score];`
+        `[${scoreInputIndex}:v] scale=420:-1:force_original_aspect_ratio=decrease${holdLastImage} [score];`
       );
     }
     steps.push(
@@ -458,19 +498,19 @@ export class NodeFFmpegService implements FFmpegService {
     );
     if (leftAdInputIndex !== null) {
       steps.push(
-        `[${leftAdInputIndex}:v] scale=220:500:force_original_aspect_ratio=decrease [leftAd];`
+        `[${leftAdInputIndex}:v] scale=220:500:force_original_aspect_ratio=decrease${holdLastImage} [leftAd];`
       );
     }
     if (rightAdInputIndex !== null) {
       steps.push(
-        `[${rightAdInputIndex}:v] scale=220:500:force_original_aspect_ratio=decrease [rightAd];`
+        `[${rightAdInputIndex}:v] scale=220:500:force_original_aspect_ratio=decrease${holdLastImage} [rightAd];`
       );
     }
 
     // Overlay chain: base → (score) → ds → client → (leftAd) → (rightAd)
     if (scoreInputIndex !== null) {
       steps.push(
-        "[base][score] overlay=30:30 [tmp0];",
+        `[base][score] overlay=30:30${endsWithCamera} [tmp0];`,
         "[tmp0][ds] overlay=main_w-overlay_w-10:main_h-overlay_h-10 [tmp1];"
       );
     } else {
@@ -490,7 +530,7 @@ export class NodeFFmpegService implements FFmpegService {
       adSlots.forEach(({ label, pos }, i) => {
         const isLast = i === adSlots.length - 1;
         const next = isLast ? "vout" : `tmp${3 + i}`;
-        steps.push(`[${cur}][${label}] overlay=${pos} [${next}]${isLast ? "" : ";"}`);
+        steps.push(`[${cur}][${label}] overlay=${pos}${endsWithCamera} [${next}]${isLast ? "" : ";"}`);
         cur = next;
       });
     } else if (highlightBufferEnabled || hw) {
@@ -510,7 +550,7 @@ export class NodeFFmpegService implements FFmpegService {
     // labels its last step [vout] when hw is on (see the branches above).
     if (hw) {
       const last = steps.length - 1;
-      steps[last] = steps[last].replace("[vout]", "[voutsw]").replace(/;?\s*$/, ";");
+      steps[last] = `${steps[last].replace("[vout]", "[voutsw]")};`;
       steps.push(`[voutsw] ${HW_UPLOAD_FILTER} [vout]`);
     }
 

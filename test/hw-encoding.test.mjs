@@ -13,7 +13,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createRequire } from "node:module";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -24,10 +24,9 @@ writeFileSync(join(FIXTURES, "client.png"), "not-a-real-png");
 process.env.CLIENT_IMAGES_PATH = process.env.CLIENT_IMAGES_PATH || join(FIXTURES, "client.png");
 process.env.DROPSHOT_GROUND_ID = process.env.DROPSHOT_GROUND_ID || "test-ground";
 
-const { VideoEncoding, HW_UPLOAD_FILTER } = require("../dist/src/infrastructure/utils/videoEncoding.js");
-const { Config } = require("../dist/src/infrastructure/config/Config.js");
+const { VideoEncoding, HardwareErrorTail, HW_UPLOAD_FILTER } = require("../dist/src/infrastructure/utils/videoEncoding.js");
+const { Config, parseHwAccel } = require("../dist/src/infrastructure/config/Config.js");
 const { NodeFFmpegService } = require("../dist/src/infrastructure/services/NodeFFmpegService.js");
-const { HighlightRendererService } = require("../dist/src/infrastructure/services/HighlightRendererService.js");
 
 function logger() {
   const lines = [];
@@ -70,9 +69,9 @@ test("auto: a probe that throws means software, never a crash", async () => {
 
 test("a court drops to software after two hardware errors; other courts keep the hardware", async () => {
   const { enc, log } = await encoding();
-  enc.reportStreamExit("c1", true, "[h264_vaapi] Failed to upload frame: VA error 1");
+  enc.reportStreamExit("c1", true, "[h264_vaapi @ 0x55] Failed to end picture encode issue: 24 (internal encoding error).");
   assert.equal(enc.useHardware("c1"), true, "one failure is not enough");
-  enc.reportStreamExit("c1", true, "[AVHWFramesContext] Failed to sync surface");
+  enc.reportStreamExit("c1", true, "[AVHWFramesContext @ 0x55] Failed to sync surface 0x3: 1 (operation failed).");
   assert.equal(enc.useHardware("c1"), false);
   assert.equal(enc.useHardware("c2"), true);
   assert.ok(log.lines.some((l) => l.level === "warn" && /using software/.test(l.msg)));
@@ -85,6 +84,67 @@ test("camera and network failures never count against the hardware", async () =>
     enc.reportStreamExit("c1", true, "Error writing trailer of rtmp://a.rtmp.youtube.com: Broken pipe");
   }
   assert.equal(enc.useHardware("c1"), true);
+});
+
+// What a healthy hardware run prints before its first frame: the encoder's name
+// in the stream list, and (Hello Padel's 4256-px cameras) the hardware decoder
+// declining the camera while ffmpeg falls back to software decoding. The libva
+// line is a box where the first driver tried isn't the one that fits.
+const HEALTHY_START = [
+  "[AVHWDeviceContext @ 0x55] libva: /usr/lib/x86_64-linux-gnu/dri/iHD_drv_video.so init failed",
+  "Stream mapping:",
+  "  Stream #0:0 (h264) -> scale:default",
+  "  overlay:default -> Stream #0:0 (h264_vaapi)",
+  "[h264 @ 0x55] Hardware does not support image size 4256x1888 (constraints: width 32-4096 height 32-4096).",
+  "[h264 @ 0x55] Failed setup for format vaapi: hwaccel initialisation returned error.",
+  "    encoder         : Lavc60.31.102 h264_vaapi",
+].join("\n");
+const PROGRESS = "frame=   13 fps=0.0 q=-0.0 size=     100kB time=00:00:00.48 bitrate=N/A speed=0.948x    \r";
+
+test("a camera or YouTube drop just after start-up never counts against the hardware", async () => {
+  for (const drop of [
+    "[in#0 @ 0x55] Error opening input: Server returned 404 Not Found",
+    "[out#0/flv @ 0x55] Error muxing a packet",
+  ]) {
+    const { enc } = await encoding();
+    for (let i = 0; i < 3; i++) {
+      for (const chunks of [[HEALTHY_START, drop], [HEALTHY_START, PROGRESS, drop]]) {
+        const tail = new HardwareErrorTail();
+        chunks.forEach((c) => tail.feed(c + "\n"));
+        enc.reportStreamExit("c1", true, tail.text);
+      }
+    }
+    assert.equal(enc.useHardware("c1"), true, drop);
+  }
+});
+
+test("a real hardware fault counts, before or after the first frame", async () => {
+  const atStart = "[AVHWDeviceContext @ 0x55] No VA display found for device /dev/dri/renderD128.";
+  const noBitrate = "[h264_vaapi @ 0x55] Driver does not support any RC mode compatible with selected options (supported modes: CQP).";
+  const later = "[h264_vaapi @ 0x55] Failed to upload encode parameters: 2 (resource allocation failed).";
+  const noDriver = "[AVHWDeviceContext @ 0x55] Failed to initialise VAAPI connection: -1 (unknown libva error).";
+  for (const chunks of [[atStart], [noDriver], [HEALTHY_START, noBitrate], [HEALTHY_START, PROGRESS, later, PROGRESS]]) {
+    const { enc } = await encoding();
+    for (let i = 0; i < 2; i++) {
+      const tail = new HardwareErrorTail();
+      chunks.forEach((c) => tail.feed(c + "\n"));
+      enc.reportStreamExit("c1", true, tail.text);
+    }
+    assert.equal(enc.useHardware("c1"), false, chunks.at(-1));
+  }
+});
+
+test("VIDEO_HW_ACCEL: every usual spelling of off means off, and so does a typo", () => {
+  for (const v of ["off", "OFF", " false ", "0", "no", "disbaled"]) assert.equal(parseHwAccel(v), "off", v);
+  for (const v of ["", "auto", "on", "true", "1"]) assert.equal(parseHwAccel(v), "auto", v);
+});
+
+// The service falls back to software when it isn't given an encoder, so losing
+// this argument in a merge would switch the hardware off without any error.
+test("main gives the live stream the encoder that ran the test encode", () => {
+  const main = readFileSync(new URL("../src/main.ts", import.meta.url), "utf8");
+  assert.match(main, /await videoEncoding\.init\(\)/);
+  assert.match(main, /new NodeFFmpegService\(this\.logger, config, videoEncoding\)/);
 });
 
 test("software runs never count either", async () => {
@@ -158,8 +218,9 @@ test("hardware: both outputs encode on the GPU from uploaded frames", async () =
   // Both outputs are mapped from the uploaded pads.
   assert.equal(args[args.indexOf("-map") + 1], "[vout]");
   assert.ok(args.includes("[hlbuf]"));
-  // Keyframes every segment are still forced, or the buffer can't be cut.
-  assert.ok(args.some((a) => a.startsWith("expr:gte(t,n_forced*")));
+  // Forced keyframes on both: YouTube needs one every 4 s or less, and the
+  // buffer can only be cut at them.
+  assert.equal(args.filter((a) => a.startsWith("expr:gte(t,n_forced*")).length, 2);
 });
 
 test("hardware without a highlight buffer: the single output is still uploaded and mapped", async () => {
@@ -186,31 +247,4 @@ test("the overlay chain is identical on hardware and software", async () => {
       .replace(/\s+/g, " ")
       .trim();
   assert.equal(strip(filterOf(build(enc, true))), strip(filterOf(build(enc, false))));
-});
-
-// ── the reel render ──────────────────────────────────────────────────────────
-
-test("reel render: hardware encodes uploaded frames; software is unchanged", async () => {
-  const dir = mkdtempSync(join(tmpdir(), "hw-render-"));
-  try {
-    writeFileSync(join(dir, "ds.png"), "x");
-    writeFileSync(join(dir, "client.png"), "x");
-    const { enc } = await encoding();
-    const r = new HighlightRendererService(join(dir, "ds.png"), join(dir, "client.png"), logger(), 1, 0.85, enc);
-
-    const sw = r.buildRenderArgs("clip.mp4", 864, 1080, { width: 3504, height: 790 }, false);
-    assert.deepEqual(codecs(sw), ["libx264"]);
-    assert.equal(sw[sw.indexOf("-map") + 1], "[vout]");
-    assert.ok(sw.includes("-pix_fmt"));
-
-    const hw = r.buildRenderArgs("clip.mp4", 864, 1080, { width: 3504, height: 790 }, true);
-    assert.deepEqual(codecs(hw), ["h264_vaapi"]);
-    assert.ok(hw.indexOf("-init_hw_device") < hw.indexOf("-i"));
-    assert.equal(hw[hw.indexOf("-map") + 1], "[vhw]");
-    assert.ok(filterOf(hw).endsWith(`[vout] ${HW_UPLOAD_FILTER} [vhw]`), filterOf(hw));
-    assert.ok(!hw.includes("-pix_fmt"), "pix_fmt conflicts with GPU frames");
-    assert.ok(hw.includes("+faststart"));
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
 });
