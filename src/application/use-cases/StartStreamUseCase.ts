@@ -29,6 +29,12 @@ import {
 export class StartStreamUseCase {
   private readonly config = Config.getInstance().get();
 
+  // An offline camera can refuse a connection within milliseconds, so without a
+  // pause the retry loop starts ffmpeg several times a second. A run that lasted
+  // longer than SHORT_RUN_MS was a real stream: reconnect it at once.
+  private readonly SHORT_RUN_MS = 10_000;
+  private readonly RETRY_PAUSE_MS = 3_000;
+
   constructor(
     private readonly streamRepository: StreamRepository,
     private readonly ffmpegService: FFmpegService,
@@ -235,10 +241,15 @@ export class StartStreamUseCase {
         this.logger.info("Detecting audio for stream", {
           streamId: streamId.value,
         });
-        hasAudio = await this.ffmpegService.detectAudio(cameraUrl);
+        // null = the camera didn't answer. That says nothing about its audio, so
+        // keep the last known answer: a camera that comes back right after this
+        // check would otherwise stream silent until the next restart.
+        const detected = await this.ffmpegService.detectAudio(cameraUrl);
+        hasAudio = detected ?? request.lastKnownAudio ?? false;
         this.logger.info("Audio detection result", {
           streamId: streamId.value,
           hasAudio,
+          cameraAnswered: detected !== null,
         });
       }
       stream.setAudio(hasAudio);
@@ -247,8 +258,15 @@ export class StartStreamUseCase {
       this.logger.info("Starting FFmpeg process", { streamId: streamId.value });
 
       // This will attempt a retry if the stream gives a retryable error
+      let ffmpegStartedAt = Date.now();
       const onRetryStream = async (event: StartStreamRequest) => {
         this.logger.info("Stream retrying", { event });
+
+        // Pause BEFORE reading the state below, so a stop that arrives during
+        // the pause is honoured.
+        if (Date.now() - ffmpegStartedAt < this.SHORT_RUN_MS) {
+          await new Promise((resolve) => setTimeout(resolve, this.RETRY_PAUSE_MS));
+        }
 
         // fetch the updated state from the repository
         const updatedStream = await this.streamRepository.findById(streamId);
@@ -270,7 +288,10 @@ export class StartStreamUseCase {
         await this.streamRepository.save(updatedStream);
 
         // start a new process
-        await this.execute(request, stopUseCase);
+        await this.execute(
+          { ...request, lastKnownAudio: hasAudio },
+          stopUseCase
+        );
       };
 
       // Tear down any rotator left over from a previous run on this court now,
@@ -352,6 +373,7 @@ export class StartStreamUseCase {
         bufferDir: highlightBufferDir,
       });
 
+      ffmpegStartedAt = Date.now();
       const ffmpegProcess = await this.ffmpegService.startStream(
         cameraUrl,
         request.streamKey,
